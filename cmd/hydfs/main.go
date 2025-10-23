@@ -1,0 +1,211 @@
+package main
+
+import (
+	"bufio"
+	"flag"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"hydfs/internal/logger"
+	"hydfs/internal/membership"
+	"hydfs/internal/network"
+)
+
+func main() {
+	// Command line flags
+	nodeID := flag.String("id", "", "Node ID (host:port:timestamp)")
+	introducerHost := flag.String("introducer-host", "127.0.0.1", "Introducer host")
+	introducerPort := flag.Int("introducer-port", 0, "Introducer port")
+	isIntroducer := flag.Bool("introducer", false, "Run as introducer")
+	port := flag.Int("port", 5000, "UDP port for communication")
+
+	// Gossip configuration
+	gossipInterval := flag.Duration("gossip-interval", 500*time.Millisecond, "Gossip interval")
+	failTimeout := flag.Duration("fail-timeout", 2*time.Second, "Failure timeout")
+	suspectTimeout := flag.Duration("suspect-timeout", 1*time.Second, "Suspect timeout")
+	cleanupTimeout := flag.Duration("cleanup-timeout", 3*time.Second, "Cleanup timeout")
+	gossipFanout := flag.Int("gossip-fanout", 3, "Gossip fanout")
+	enableSuspicion := flag.Bool("suspicion", true, "Enable suspicion mode")
+
+	flag.Parse()
+
+	// Validate required parameters
+	if *nodeID == "" {
+		fmt.Println("Error: -id is required (format host:port:timestamp)")
+		os.Exit(1)
+	}
+
+	if !*isIntroducer && *introducerPort == 0 {
+		fmt.Println("Error: -introducer-port is required when not an introducer")
+		os.Exit(1)
+	}
+
+	// Parse port from nodeID
+	nodePort, err := parsePortFromNodeID(*nodeID)
+	if err != nil {
+		fmt.Printf("Error: failed to parse port from node ID: %v\n", err)
+		os.Exit(1)
+	}
+
+	// Use nodeID port if port not specified
+	if *port == 5000 {
+		*port = nodePort
+	}
+
+	// Initialize logger
+	loggerInstance, err := logger.NewLogger(*nodeID)
+	if err != nil {
+		fmt.Printf("Error: failed to initialize logger: %v\n", err)
+		os.Exit(1)
+	}
+	defer loggerInstance.Close()
+
+	fmt.Printf("Starting HyDFS node: %s (introducer=%t, port=%d)\n",
+		*nodeID, *isIntroducer, *port)
+	fmt.Printf("Log file: %s\n", loggerInstance.GetFilePath())
+
+	// Create UDP server
+	udpServer := network.NewUDPServer(*port)
+	if err := udpServer.Start(); err != nil {
+		fmt.Printf("Error: failed to start UDP server: %v\n", err)
+		os.Exit(1)
+	}
+	defer udpServer.Stop()
+
+	// Create membership list
+	membershipList := membership.NewMembershipList(*nodeID)
+
+	// Create gossip configuration
+	gossipConfig := &membership.GossipConfig{
+		TGossip:         *gossipInterval,
+		TFail:           *failTimeout,
+		TSuspect:        *suspectTimeout,
+		TCleanup:        *cleanupTimeout,
+		EnableSuspicion: *enableSuspicion,
+		NumPeers:        *gossipFanout,
+	}
+
+	// Create gossip node (but don't start yet)
+	gossipNode := membership.NewGossipNode(membershipList, udpServer, gossipConfig, *isIntroducer, loggerInstance)
+	defer gossipNode.Stop()
+
+	fmt.Println("HyDFS node initialized successfully!")
+	fmt.Println("Commands: join | list_mem | list_self | leave | quit")
+
+	// Start CLI
+	runCLI(membershipList, gossipNode, *introducerHost, *introducerPort, *isIntroducer, loggerInstance)
+}
+
+func parsePortFromNodeID(nodeID string) (int, error) {
+	parts := strings.Split(nodeID, ":")
+	if len(parts) < 2 {
+		return 0, fmt.Errorf("invalid node id: %s", nodeID)
+	}
+	return strconv.Atoi(parts[1])
+}
+
+func runCLI(membershipList *membership.MembershipList, gossipNode *membership.GossipNode, introducerHost string, introducerPort int, isIntroducer bool, loggerInstance *logger.Logger) {
+	// Simple CLI for testing
+	scanner := bufio.NewScanner(os.Stdin)
+
+	for {
+		fmt.Print("> ")
+		if !scanner.Scan() {
+			break
+		}
+
+		line := strings.TrimSpace(scanner.Text())
+		parts := strings.Fields(line)
+
+		if len(parts) == 0 {
+			continue
+		}
+
+		command := strings.ToLower(parts[0])
+
+		switch command {
+		case "join":
+			loggerInstance.Log("CLI_COMMAND", "User issued join command")
+			handleJoin(gossipNode, introducerHost, introducerPort, isIntroducer, loggerInstance)
+		case "list_mem":
+			loggerInstance.Log("CLI_COMMAND", "User issued list_mem command")
+			listMembership(membershipList)
+		case "list_self":
+			loggerInstance.Log("CLI_COMMAND", "User issued list_self command")
+			fmt.Println(membershipList.GetNodeID())
+		case "leave":
+			loggerInstance.Log("CLI_COMMAND", "User issued leave command")
+			handleLeave(gossipNode, loggerInstance)
+		case "quit":
+			loggerInstance.Log("CLI_COMMAND", "User issued quit command")
+			fmt.Println("Exiting...")
+			return
+		default:
+			loggerInstance.Log("CLI_ERROR", fmt.Sprintf("Unknown command: %s", command))
+			fmt.Printf("Unknown command: %s\n", command)
+			fmt.Println("Available commands: join | list_mem | list_self | leave | quit")
+		}
+	}
+}
+
+func handleJoin(gossipNode *membership.GossipNode, introducerHost string, introducerPort int, isIntroducer bool, loggerInstance *logger.Logger) {
+	fmt.Println("Starting gossip protocol...")
+	loggerInstance.Log("JOIN_INITIATED", "Starting gossip protocol")
+
+	// Start the gossip node
+	if err := gossipNode.Start(); err != nil {
+		fmt.Printf("Error: failed to start gossip node: %v\n", err)
+		loggerInstance.Log("JOIN_ERROR", fmt.Sprintf("Failed to start gossip node: %v", err))
+		return
+	}
+
+	// Join the cluster if not introducer
+	if !isIntroducer {
+		if err := gossipNode.SendJoinRequest(introducerHost, introducerPort); err != nil {
+			fmt.Printf("Warning: failed to send join request: %v\n", err)
+			loggerInstance.Log("JOIN_ERROR", fmt.Sprintf("Failed to send join request: %v", err))
+		} else {
+			fmt.Printf("Join request sent to introducer %s:%d\n", introducerHost, introducerPort)
+			loggerInstance.Log("JOIN_REQUEST_SENT", fmt.Sprintf("Sent join request to introducer %s:%d", introducerHost, introducerPort))
+		}
+	} else {
+		fmt.Println("Started as introducer - waiting for join requests...")
+		loggerInstance.Log("JOIN_INTRODUCER", "Started as introducer - waiting for join requests")
+	}
+
+	fmt.Println("Gossip protocol started successfully!")
+	loggerInstance.Log("JOIN_SUCCESS", "Gossip protocol started successfully")
+}
+
+func listMembership(membershipList *membership.MembershipList) {
+	members := membershipList.GetAllMembers()
+	if len(members) == 0 {
+		fmt.Println("(no members)")
+		return
+	}
+
+	fmt.Printf("%-12s %-25s %-8s %-6s %-6s\n", "State", "ID", "Inc", "HB", "LastSeen")
+	fmt.Println(strings.Repeat("-", 65))
+
+	for id, m := range members {
+		fmt.Printf("%-12s %-25s %-8d %-6d %-6d\n",
+			m.State, id, m.Inc, m.Heartbeat, m.LastSeen)
+	}
+}
+
+func handleLeave(gossipNode *membership.GossipNode, loggerInstance *logger.Logger) {
+	fmt.Println("Initiating graceful leave...")
+	loggerInstance.Log("LEAVE_INITIATED", "Initiating graceful leave")
+	
+	if err := gossipNode.Leave(); err != nil {
+		fmt.Printf("Error: failed to initiate leave: %v\n", err)
+		loggerInstance.Log("LEAVE_ERROR", fmt.Sprintf("Failed to initiate leave: %v", err))
+		return
+	}
+	
+	fmt.Println("Leave initiated successfully")
+	loggerInstance.Log("LEAVE_SUCCESS", "Leave initiated successfully")
+}
