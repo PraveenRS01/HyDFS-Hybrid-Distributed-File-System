@@ -80,6 +80,7 @@ func main() {
 
 	// Create gossip configuration
 	gossipConfig := &membership.GossipConfig{
+		M:               64, // Ring bits
 		TGossip:         *gossipInterval,
 		TFail:           *failTimeout,
 		TSuspect:        *suspectTimeout,
@@ -187,25 +188,36 @@ func listMembership(membershipList *membership.MembershipList) {
 		return
 	}
 
-	fmt.Printf("%-12s %-25s %-8s %-6s %-6s\n", "State", "ID", "Inc", "HB", "LastSeen")
-	fmt.Println(strings.Repeat("-", 65))
+	fmt.Printf("%-20s %-12s %-25s %-8s %-6s\n", "NodeID", "State", "IP:Port", "Inc", "HB")
+	fmt.Println(strings.Repeat("-", 75))
 
-	for id, m := range members {
-		fmt.Printf("%-12s %-25s %-8d %-6d %-6d\n",
-			m.State, id, m.Inc, m.Heartbeat, m.LastSeen)
+	for idStr, m := range members {
+		// Parse the string ID to get components
+		ip, port, timestamp, err := membership.ParseNodeIDString(idStr)
+		if err != nil {
+			fmt.Printf("%-20s %-12s %-25s %-8d %-6d\n",
+				"INVALID", m.State, idStr, m.Inc, m.Heartbeat)
+			continue
+		}
+
+		// Compute NodeID hash
+		nodeID := membership.ComputeNodeID(ip, port, timestamp)
+
+		fmt.Printf("%-20d %-12s %-25s %-8d %-6d\n",
+			nodeID, m.State, fmt.Sprintf("%s:%d", ip, port), m.Inc, m.Heartbeat)
 	}
 }
 
 func handleLeave(gossipNode *membership.GossipNode, loggerInstance *logger.Logger) {
 	fmt.Println("Initiating graceful leave...")
 	loggerInstance.Log("LEAVE_INITIATED", "Initiating graceful leave")
-	
+
 	if err := gossipNode.Leave(); err != nil {
 		fmt.Printf("Error: failed to initiate leave: %v\n", err)
 		loggerInstance.Log("LEAVE_ERROR", fmt.Sprintf("Failed to initiate leave: %v", err))
 		return
 	}
-	
+
 	fmt.Println("Leave initiated successfully")
 	loggerInstance.Log("LEAVE_SUCCESS", "Leave initiated successfully")
 }

@@ -2,9 +2,11 @@ package membership
 
 import (
 	"crypto/sha1"
+	"encoding/binary"
 	"fmt"
 	"math/rand"
 	"net"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -13,6 +15,76 @@ import (
 	"hydfs/internal/logger"
 	"hydfs/internal/network"
 )
+
+// NodeID type alias for uint64
+type NodeID = uint64
+
+// NodeStatus represents the status of a node
+type NodeStatus int
+
+const (
+	ALIVE NodeStatus = iota
+	SUSPECTED
+	FAILED
+)
+
+func (s NodeStatus) String() string {
+	return [...]string{"ALIVE", "SUSPECTED", "FAILED"}[s]
+}
+
+// MembershipEntry represents a node in the membership list
+type MembershipEntry struct {
+	NodeID       NodeID
+	IP           string
+	Port         uint16
+	Timestamp    int64 // Unix seconds at node start
+	Heartbeat    uint64
+	Status       NodeStatus
+	LastUpdateNs int64 // Monotonic time of last update
+}
+
+// MembershipSnapshot represents a complete membership state
+type MembershipSnapshot struct {
+	Members   map[NodeID]MembershipEntry
+	Timestamp int64
+}
+
+// FDConfig holds failure detection configuration
+type FDConfig struct {
+	M              int // Ring bits (64)
+	GossipInterval time.Duration
+	GossipFanout   int
+	SuspectTimeout time.Duration
+	FailTimeout    time.Duration
+}
+
+// ComputeNodeID generates deterministic ring ID from IP:Port:Timestamp
+func ComputeNodeID(ip string, port uint16, timestamp int64) uint64 {
+	idStr := fmt.Sprintf("%s:%d:%d", ip, port, timestamp)
+	hash := sha1.Sum([]byte(idStr))
+	return binary.BigEndian.Uint64(hash[:8])
+}
+
+// ParseNodeIDString parses CLI string format to components
+func ParseNodeIDString(nodeIDStr string) (ip string, port uint16, timestamp int64, err error) {
+	parts := strings.Split(nodeIDStr, ":")
+	if len(parts) != 3 {
+		return "", 0, 0, fmt.Errorf("invalid node ID format")
+	}
+
+	ip = parts[0]
+	portUint64, err := strconv.ParseUint(parts[1], 10, 16)
+	if err != nil {
+		return "", 0, 0, err
+	}
+
+	timestamp, err = strconv.ParseInt(parts[2], 10, 64)
+	if err != nil {
+		return "", 0, 0, err
+	}
+
+	return ip, uint16(portUint64), timestamp, nil
+}
 
 // Member represents a node in the membership list
 type Member struct {
@@ -25,6 +97,7 @@ type Member struct {
 
 // GossipConfig holds gossip-specific configuration
 type GossipConfig struct {
+	M               int // Ring bits (64)
 	TGossip         time.Duration
 	TFail           time.Duration
 	TSuspect        time.Duration
@@ -44,6 +117,9 @@ type GossipNode struct {
 	stopChan       chan struct{}
 	isLeaving      bool
 	leaveStartTime time.Time
+
+	// Change detection and emission
+	changeCh chan MembershipSnapshot
 }
 
 // MembershipList represents the membership list
@@ -80,6 +156,7 @@ func NewGossipNode(membership *MembershipList, udpServer *network.UDPServer, con
 		stopChan:       make(chan struct{}),
 		isLeaving:      false,
 		leaveStartTime: time.Time{},
+		changeCh:       make(chan MembershipSnapshot, 5), // Buffer size 5, keep-latest policy
 	}
 
 	if logger != nil {
@@ -89,6 +166,155 @@ func NewGossipNode(membership *MembershipList, udpServer *network.UDPServer, con
 	return node
 }
 
+// CompareMembership checks if membership has changed (only FAILED status changes count)
+func (g *GossipNode) compareMembership(oldSnap, newSnap MembershipSnapshot) bool {
+	// Quick check: different number of members
+	if len(oldSnap.Members) != len(newSnap.Members) {
+		return true // Changed
+	}
+
+	// Deep check: compare each ProcessID + Status
+	for nodeID, newEntry := range newSnap.Members {
+		oldEntry, exists := oldSnap.Members[nodeID]
+		if !exists {
+			return true // New ProcessID added
+		}
+
+		// Only consider FAILED status changes as actual changes
+		// SUSPECTED transitions don't count as changes
+		if oldEntry.Status != FAILED && newEntry.Status == FAILED {
+			return true // ProcessID moved to FAILED
+		}
+
+		// Check if ProcessID was removed (different timestamp = rejoin)
+		if oldEntry.Timestamp != newEntry.Timestamp {
+			return true // ProcessID changed (rejoin)
+		}
+	}
+
+	// Check if any ProcessID was removed
+	for nodeID := range oldSnap.Members {
+		if _, exists := newSnap.Members[nodeID]; !exists {
+			return true // ProcessID removed
+		}
+	}
+
+	return false // No change
+}
+
+// createSnapshot creates current membership snapshot
+func (g *GossipNode) createSnapshot() MembershipSnapshot {
+	g.membership.mu.RLock()
+	defer g.membership.mu.RUnlock()
+
+	// Convert old Member format to new MembershipEntry format
+	// Only include ALIVE nodes in the snapshot
+	membersCopy := make(map[NodeID]MembershipEntry)
+	for idStr, member := range g.membership.entries {
+		// Parse the old string ID to get components
+		ip, port, timestamp, err := ParseNodeIDString(idStr)
+		if err != nil {
+			continue // Skip invalid entries
+		}
+
+		nodeID := ComputeNodeID(ip, port, timestamp)
+
+		// Convert state string to NodeStatus
+		var status NodeStatus
+		switch member.State {
+		case "Alive":
+			status = ALIVE
+		case "Suspected":
+			status = SUSPECTED
+		case "Failed":
+			status = FAILED
+		default:
+			status = ALIVE
+		}
+
+		// Include ALIVE and SUSPECTED nodes in the snapshot (exclude only FAILED)
+		if status != FAILED {
+			membersCopy[nodeID] = MembershipEntry{
+				NodeID:       nodeID,
+				IP:           ip,
+				Port:         port,
+				Timestamp:    timestamp,
+				Heartbeat:    uint64(member.Heartbeat),
+				Status:       status,
+				LastUpdateNs: member.LastSeen * 1000000, // Convert to nanoseconds
+			}
+		}
+	}
+
+	return MembershipSnapshot{
+		Members:   membersCopy,
+		Timestamp: time.Now().UnixNano(),
+	}
+}
+
+// EmitMembershipChange sends snapshot to Module 2 (non-blocking)
+func (g *GossipNode) emitMembershipChange(snap MembershipSnapshot) {
+	// Log the snapshot contents (sorted by NodeID)
+	var nodeIDs []NodeID
+	for nodeID := range snap.Members {
+		nodeIDs = append(nodeIDs, nodeID)
+	}
+
+	// Sort NodeIDs in ascending order
+	sort.Slice(nodeIDs, func(i, j int) bool {
+		return nodeIDs[i] < nodeIDs[j]
+	})
+
+	// Create sorted snapshot description
+	var snapshotDesc strings.Builder
+	snapshotDesc.WriteString(fmt.Sprintf("Snapshot with %d members (ALIVE+SUSPECTED): [", len(snap.Members)))
+	for i, nodeID := range nodeIDs {
+		if i > 0 {
+			snapshotDesc.WriteString(", ")
+		}
+		entry := snap.Members[nodeID]
+		snapshotDesc.WriteString(fmt.Sprintf("%d(%s:%d,%s)", nodeID, entry.IP, entry.Port, entry.Status))
+	}
+	snapshotDesc.WriteString("]")
+
+	select {
+	case g.changeCh <- snap:
+		// Successfully sent
+		if g.logger != nil {
+			g.logger.Log("MEMBERSHIP_CHANGE_EMITTED", fmt.Sprintf("Emitted membership change with %d members", len(snap.Members)))
+			g.logger.Log("MEMBERSHIP_SNAPSHOT", snapshotDesc.String())
+		}
+	default:
+		// Channel full, drain old notifications and send latest
+		select {
+		case <-g.changeCh:
+			// Removed one old notification
+		default:
+			// Channel still full, try again
+		}
+
+		// Now try to send the latest notification
+		select {
+		case g.changeCh <- snap:
+			// Successfully sent latest
+			if g.logger != nil {
+				g.logger.Log("MEMBERSHIP_CHANGE_EMITTED", fmt.Sprintf("Emitted latest membership change with %d members (replaced old)", len(snap.Members)))
+				g.logger.Log("MEMBERSHIP_SNAPSHOT", snapshotDesc.String())
+			}
+		default:
+			// Still can't send (shouldn't happen with proper buffer size)
+			if g.logger != nil {
+				g.logger.Log("MEMBERSHIP_CHANGE_DROPPED", "Failed to emit membership change (buffer issue)")
+			}
+		}
+	}
+}
+
+// SubscribeMembershipChanges returns read-only channel for Module 2
+func (g *GossipNode) SubscribeMembershipChanges() <-chan MembershipSnapshot {
+	return g.changeCh
+}
+
 // Start starts the gossip protocol
 func (g *GossipNode) Start() error {
 	g.membership.AddSelf()
@@ -96,6 +322,10 @@ func (g *GossipNode) Start() error {
 	if g.logger != nil {
 		g.logger.Log("GOSSIP_START", "Starting gossip protocol")
 	}
+
+	// Emit initial membership change (self only)
+	initialSnap := g.createSnapshot()
+	g.emitMembershipChange(initialSnap)
 
 	// Start message receiving loop
 	go g.messageLoop()
@@ -382,7 +612,19 @@ func (g *GossipNode) handleGossipMessage(msg *network.Message, addr *net.UDPAddr
 		}
 	}
 
+	// Take snapshot BEFORE applying gossip
+	oldSnap := g.createSnapshot()
+
 	g.mergeMembership(members)
+
+	// Take snapshot AFTER applying gossip
+	newSnap := g.createSnapshot()
+
+	// Emit change notification ONLY if membership actually changed
+	if g.compareMembership(oldSnap, newSnap) {
+		g.emitMembershipChange(newSnap)
+	}
+
 	return nil
 }
 
@@ -418,6 +660,12 @@ func (g *GossipNode) handleJoinRequest(msg *network.Message, addr *net.UDPAddr) 
 		g.logger.Log("MEMBERSHIP_ADDED", fmt.Sprintf("Added new member %s (Alive, inc=0, hb=0)", nodeID))
 	}
 
+	// Take snapshot AFTER adding new member
+	newSnap := g.createSnapshot()
+
+	// Emit change notification (ALWAYS emit on join - new ProcessID added)
+	g.emitMembershipChange(newSnap)
+
 	return g.sendJoinResponse(addr, nodeID, int64(ts))
 }
 
@@ -437,6 +685,12 @@ func (g *GossipNode) handleJoinResponse(msg *network.Message, addr *net.UDPAddr)
 
 	members := g.parseMembers(membersData)
 	g.mergeMembership(members)
+
+	// Take snapshot AFTER applying membership
+	newSnap := g.createSnapshot()
+
+	// Emit change notification (ALWAYS emit on join response - new ProcessIDs added)
+	g.emitMembershipChange(newSnap)
 
 	return nil
 }
@@ -610,6 +864,7 @@ func (g *GossipNode) failureDetectionLoop() {
 func (g *GossipNode) checkFailures() {
 	members := g.membership.GetAllMembers()
 	now := time.Now().UnixMilli()
+	hasChanges := false
 
 	for id, member := range members {
 		if g.shouldSkipMember(id, member) {
@@ -627,11 +882,13 @@ func (g *GossipNode) checkFailures() {
 				if g.logger != nil {
 					g.logger.LogStdout("FAILURE_SUSPECTED", fmt.Sprintf("Node %s moved to SUSPECTED state (last seen %dms ago)", id, delta))
 				}
+				// SUSPECTED transition is NOT a membership change
 			} else if member.State == "Suspected" && delta > suspectOnlyThreshold {
 				g.membership.UpdateMember(id, member.Heartbeat, "Failed", member.Inc)
 				if g.logger != nil {
 					g.logger.LogStdout("FAILURE_DETECTED", fmt.Sprintf("Node %s moved to FAILED state (last seen %dms ago)", id, delta))
 				}
+				hasChanges = true // Only FAILED transition counts as membership change
 			}
 		} else {
 			if member.State == "Alive" && delta > threshold {
@@ -639,8 +896,15 @@ func (g *GossipNode) checkFailures() {
 				if g.logger != nil {
 					g.logger.LogStdout("FAILURE_DETECTED", fmt.Sprintf("Node %s moved to FAILED state (last seen %dms ago)", id, delta))
 				}
+				hasChanges = true // Only FAILED transition counts as membership change
 			}
 		}
+	}
+
+	// Only emit membership change if there were actual state changes
+	if hasChanges {
+		newSnap := g.createSnapshot()
+		g.emitMembershipChange(newSnap)
 	}
 }
 
