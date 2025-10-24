@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"hydfs/internal/filesystem"
 	"hydfs/internal/logger"
 	"hydfs/internal/membership"
 	"hydfs/internal/network"
@@ -93,11 +94,31 @@ func main() {
 	gossipNode := membership.NewGossipNode(membershipList, udpServer, gossipConfig, *isIntroducer, loggerInstance)
 	defer gossipNode.Stop()
 
+	// Create filesystem (handles all orchestration internally)
+	fileSystem := filesystem.NewFileSystem(udpServer, *nodeID, loggerInstance)
+	if fileSystem == nil {
+		fmt.Println("Error: failed to create filesystem")
+		os.Exit(1)
+	}
+
+	// Subscribe filesystem to membership changes
+	fileSystem.SubscribeToMembershipChanges(gossipNode)
+
+	// Start TCP server for file operations
+	if err := fileSystem.StartTCPServer(); err != nil {
+		fmt.Printf("Error: failed to start TCP server: %v\n", err)
+		os.Exit(1)
+	}
+	defer fileSystem.StopTCPServer()
+
+	// Start TCP connection handler in background
+	go fileSystem.HandleTCPConnections()
+
 	fmt.Println("HyDFS node initialized successfully!")
-	fmt.Println("Commands: join | list_mem | list_self | leave | quit")
+	fmt.Println("Commands: join | list_mem | list_self | leave | quit | create <localfile> <remotefile>")
 
 	// Start CLI
-	runCLI(membershipList, gossipNode, *introducerHost, *introducerPort, *isIntroducer, loggerInstance)
+	runCLI(membershipList, gossipNode, fileSystem, *introducerHost, *introducerPort, *isIntroducer, loggerInstance)
 }
 
 func parsePortFromNodeID(nodeID string) (int, error) {
@@ -108,7 +129,7 @@ func parsePortFromNodeID(nodeID string) (int, error) {
 	return strconv.Atoi(parts[1])
 }
 
-func runCLI(membershipList *membership.MembershipList, gossipNode *membership.GossipNode, introducerHost string, introducerPort int, isIntroducer bool, loggerInstance *logger.Logger) {
+func runCLI(membershipList *membership.MembershipList, gossipNode *membership.GossipNode, fileSystem *filesystem.FileSystem, introducerHost string, introducerPort int, isIntroducer bool, loggerInstance *logger.Logger) {
 	// Simple CLI for testing
 	scanner := bufio.NewScanner(os.Stdin)
 
@@ -140,6 +161,15 @@ func runCLI(membershipList *membership.MembershipList, gossipNode *membership.Go
 		case "leave":
 			loggerInstance.Log("CLI_COMMAND", "User issued leave command")
 			handleLeave(gossipNode, loggerInstance)
+		case "create":
+			if len(parts) < 3 {
+				fmt.Println("Usage: create <localfile> <remotefile>")
+				continue
+			}
+			localFile := parts[1]
+			remoteFile := parts[2]
+			loggerInstance.Log("CLI_COMMAND", fmt.Sprintf("User issued create command: %s -> %s", localFile, remoteFile))
+			handleCreate(fileSystem, localFile, remoteFile, loggerInstance)
 		case "quit":
 			loggerInstance.Log("CLI_COMMAND", "User issued quit command")
 			fmt.Println("Exiting...")
@@ -147,7 +177,7 @@ func runCLI(membershipList *membership.MembershipList, gossipNode *membership.Go
 		default:
 			loggerInstance.Log("CLI_ERROR", fmt.Sprintf("Unknown command: %s", command))
 			fmt.Printf("Unknown command: %s\n", command)
-			fmt.Println("Available commands: join | list_mem | list_self | leave | quit")
+			fmt.Println("Available commands: join | list_mem | list_self | leave | quit | create <localfile> <remotefile>")
 		}
 	}
 }
@@ -220,4 +250,24 @@ func handleLeave(gossipNode *membership.GossipNode, loggerInstance *logger.Logge
 
 	fmt.Println("Leave initiated successfully")
 	loggerInstance.Log("LEAVE_SUCCESS", "Leave initiated successfully")
+}
+
+func handleCreate(fileSystem *filesystem.FileSystem, localFile string, remoteFile string, loggerInstance *logger.Logger) {
+	// Read local file
+	data, err := os.ReadFile(localFile)
+	if err != nil {
+		fmt.Printf("Error reading local file '%s': %v\n", localFile, err)
+		loggerInstance.Log("CREATE_ERROR", fmt.Sprintf("Failed to read local file %s: %v", localFile, err))
+		return
+	}
+
+	// Create remote file
+	err = fileSystem.CreateFile(remoteFile, data)
+	if err != nil {
+		fmt.Printf("Error creating remote file '%s': %v\n", remoteFile, err)
+		loggerInstance.Log("CREATE_ERROR", fmt.Sprintf("Failed to create remote file %s: %v", remoteFile, err))
+	} else {
+		fmt.Printf("Successfully created '%s' (%d bytes)\n", remoteFile, len(data))
+		loggerInstance.Log("CREATE_SUCCESS", fmt.Sprintf("Successfully created %s (%d bytes)", remoteFile, len(data)))
+	}
 }
