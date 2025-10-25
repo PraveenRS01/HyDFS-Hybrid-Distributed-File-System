@@ -92,9 +92,9 @@ type AppendEntry struct {
 // REPLICATE operation messages
 type ReplicateFileReq struct {
 	FileID      string            `json:"file_id"`
-	BaseFile    []byte            `json:"base_file"`        // Original file content
-	AppendFiles map[string][]byte `json:"append_files"`     // append_filename -> content
-	Meta        FileMeta          `json:"meta"`             // Complete metadata
+	BaseFile    []byte            `json:"base_file"`    // Original file content
+	AppendFiles map[string][]byte `json:"append_files"` // append_filename -> content
+	Meta        FileMeta          `json:"meta"`         // Complete metadata
 }
 
 type ReplicateFileResp struct {

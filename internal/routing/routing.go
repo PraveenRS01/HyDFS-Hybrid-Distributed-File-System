@@ -325,11 +325,11 @@ func (rm *RoutingManager) SubscribeToChanges() <-chan membership.MembershipSnaps
 	rm.mu.Lock()
 	rm.subscribers = append(rm.subscribers, ch)
 	rm.mu.Unlock()
-	
+
 	if rm.logger != nil {
 		rm.logger.Log("ROUTING_SUBSCRIBER_ADDED", fmt.Sprintf("Added subscriber, total subscribers: %d", len(rm.subscribers)))
 	}
-	
+
 	return ch
 }
 
