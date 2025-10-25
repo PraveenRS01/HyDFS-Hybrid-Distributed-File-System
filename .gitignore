@@ -1,3 +1,5 @@
 logs/
 storage/
 test_10mb.txt
+append*.txt
+base_file.txt

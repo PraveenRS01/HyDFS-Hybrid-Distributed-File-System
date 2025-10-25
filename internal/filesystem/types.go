@@ -8,16 +8,6 @@ type FileMeta struct {
 	LastUpdateTS int64         `json:"last_update_ts"`
 }
 
-// Append entry for tracking appends
-type AppendEntry struct {
-	AppendID  string `json:"append_id"`
-	ClientID  string `json:"client_id"`
-	Counter   uint64 `json:"counter"`
-	Timestamp int64  `json:"timestamp"`
-	Offset    int64  `json:"offset"`
-	Length    int64  `json:"length"`
-}
-
 // CREATE operation messages
 type CreateFileReq struct {
 	FileID string `json:"file_id"`
@@ -61,13 +51,40 @@ type WriteMetaResp struct {
 	Err string `json:"err,omitempty"`
 }
 
-// APPEND operation messages (for future implementation)
-type AppendFileReq struct {
+// GET operation messages
+type GetFileReq struct {
 	FileID string `json:"file_id"`
-	Data   []byte `json:"data"`
+}
+
+type GetFileResp struct {
+	OK           bool   `json:"ok"`
+	Data         []byte `json:"data,omitempty"`
+	LastUpdateTS int64  `json:"last_update_ts,omitempty"`
+	FileLength   int64  `json:"file_length,omitempty"`
+	AppendCount  int    `json:"append_count,omitempty"`
+	Err          string `json:"err,omitempty"`
+}
+
+// APPEND operation messages
+type AppendFileReq struct {
+	FileID        string `json:"file_id"`
+	Data          []byte `json:"data"`
+	Timestamp     int64  `json:"timestamp"`
+	AppendFilename string `json:"append_filename"`
+	ClientID      string `json:"client_id"`
 }
 
 type AppendFileResp struct {
 	OK  bool   `json:"ok"`
 	Err string `json:"err,omitempty"`
+}
+
+// Enhanced AppendEntry with append filename
+type AppendEntry struct {
+	AppendID   string `json:"append_id"`
+	ClientID   string `json:"client_id"`
+	Timestamp  int64  `json:"timestamp"`
+	Offset     int64  `json:"offset"`
+	Length     int64  `json:"length"`
+	AppendFile string `json:"append_file"`
 }

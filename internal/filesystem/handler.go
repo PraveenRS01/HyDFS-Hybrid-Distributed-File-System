@@ -12,15 +12,18 @@ import (
 // FileSystemHandler handles all filesystem-related messages
 type FileSystemHandler struct {
 	createHandler *CreateHandler
+	getHandler    *GetHandler
+	appendHandler *AppendHandler
 	localStore    LocalStore
-	// TODO: Add other handlers (get, append, merge)
-	logger *logger.Logger
+	logger        *logger.Logger
 }
 
 // NewFileSystemHandler creates a new filesystem handler
-func NewFileSystemHandler(createHandler *CreateHandler, localStore LocalStore, logger *logger.Logger) *FileSystemHandler {
+func NewFileSystemHandler(createHandler *CreateHandler, getHandler *GetHandler, appendHandler *AppendHandler, localStore LocalStore, logger *logger.Logger) *FileSystemHandler {
 	return &FileSystemHandler{
 		createHandler: createHandler,
+		getHandler:    getHandler,
+		appendHandler: appendHandler,
 		localStore:    localStore,
 		logger:        logger,
 	}
@@ -91,7 +94,7 @@ func (h *FileSystemHandler) handleReadFile(msg *network.Message, addr *net.UDPAd
 	}
 
 	// Handle the request
-	resp := h.handleReadFileRequest(req)
+	resp := h.getHandler.HandleReadFile(req)
 
 	// Send response (TODO: Implement proper response sending)
 	if h.logger != nil {
@@ -99,32 +102,6 @@ func (h *FileSystemHandler) handleReadFile(msg *network.Message, addr *net.UDPAd
 	}
 
 	return nil
-}
-
-// handleReadFileRequest processes READ_FILE request
-func (h *FileSystemHandler) handleReadFileRequest(req ReadFileReq) ReadFileResp {
-	// Check if file exists
-	if !h.localStore.FileExists(req.FileID) {
-		if h.logger != nil {
-			h.logger.Log("READ_FILE_NOT_FOUND", fmt.Sprintf("File %s not found", req.FileID))
-		}
-		return ReadFileResp{OK: false, Err: "file not found"}
-	}
-
-	// Read file data
-	data, err := h.localStore.ReadFile(req.FileID)
-	if err != nil {
-		if h.logger != nil {
-			h.logger.Log("READ_FILE_ERROR", fmt.Sprintf("Failed to read file %s: %v", req.FileID, err))
-		}
-		return ReadFileResp{OK: false, Err: err.Error()}
-	}
-
-	if h.logger != nil {
-		h.logger.Log("READ_FILE_SUCCESS", fmt.Sprintf("Read file %s (%d bytes)", req.FileID, len(data)))
-	}
-
-	return ReadFileResp{OK: true, Data: data}
 }
 
 // handleReadMeta processes READ_META messages
@@ -211,31 +188,89 @@ func (h *FileSystemHandler) HandleTCPConnection(conn net.Conn) {
 		var resp interface{}
 
 		if _, hasData := rawMessage["data"]; hasData {
-			// This is a CREATE_FILE request
-			var req CreateFileReq
-			// Properly marshal rawMessage to JSON, then unmarshal to struct
-			jsonBytes, err := json.Marshal(rawMessage)
-			if err == nil {
-				err = json.Unmarshal(jsonBytes, &req)
-				if err == nil {
-					if h.logger != nil {
-						h.logger.Log("TCP_CREATE_REQUEST", fmt.Sprintf("Received CREATE_FILE request for %s (%d bytes)", req.FileID, len(req.Data)))
+			// Check if this is an APPEND_FILE request (has timestamp and append_filename)
+			if _, hasTimestamp := rawMessage["timestamp"]; hasTimestamp {
+				if _, hasAppendFilename := rawMessage["append_filename"]; hasAppendFilename {
+					// APPEND_FILE request
+					var req AppendFileReq
+					jsonBytes, err := json.Marshal(rawMessage)
+					if err == nil {
+						err = json.Unmarshal(jsonBytes, &req)
+						if err == nil {
+							if h.logger != nil {
+								h.logger.Log("TCP_APPEND_REQUEST", fmt.Sprintf("Received APPEND_FILE request for %s (%d bytes, timestamp=%d)", req.FileID, len(req.Data), req.Timestamp))
+							}
+							resp = h.appendHandler.HandleAppendFile(req)
+						}
 					}
-					resp = h.createHandler.HandleCreateFile(req)
+				} else {
+					// CREATE_FILE request
+					var req CreateFileReq
+					jsonBytes, err := json.Marshal(rawMessage)
+					if err == nil {
+						err = json.Unmarshal(jsonBytes, &req)
+						if err == nil {
+							if h.logger != nil {
+								h.logger.Log("TCP_CREATE_REQUEST", fmt.Sprintf("Received CREATE_FILE request for %s (%d bytes)", req.FileID, len(req.Data)))
+							}
+							resp = h.createHandler.HandleCreateFile(req)
+						}
+					}
+				}
+			} else {
+				// CREATE_FILE request (legacy)
+				var req CreateFileReq
+				jsonBytes, err := json.Marshal(rawMessage)
+				if err == nil {
+					err = json.Unmarshal(jsonBytes, &req)
+					if err == nil {
+						if h.logger != nil {
+							h.logger.Log("TCP_CREATE_REQUEST", fmt.Sprintf("Received CREATE_FILE request for %s (%d bytes)", req.FileID, len(req.Data)))
+						}
+						resp = h.createHandler.HandleCreateFile(req)
+					}
 				}
 			}
 		} else if _, hasFileID := rawMessage["file_id"]; hasFileID {
-			// This is a READ_FILE request
-			var req ReadFileReq
-			// Properly marshal rawMessage to JSON, then unmarshal to struct
-			jsonBytes, err := json.Marshal(rawMessage)
-			if err == nil {
-				err = json.Unmarshal(jsonBytes, &req)
+			// Determine request type based on message structure
+			if _, hasMeta := rawMessage["meta"]; hasMeta {
+				// WRITE_META request
+				var req WriteMetaReq
+				jsonBytes, err := json.Marshal(rawMessage)
 				if err == nil {
-					if h.logger != nil {
-						h.logger.Log("TCP_READ_REQUEST", fmt.Sprintf("Received READ_FILE request for %s", req.FileID))
+					err = json.Unmarshal(jsonBytes, &req)
+					if err == nil {
+						if h.logger != nil {
+							h.logger.Log("TCP_WRITE_META_REQUEST", fmt.Sprintf("Received WRITE_META request for %s", req.FileID))
+						}
+						resp = h.handleWriteMetaTCP(req)
 					}
-					resp = h.handleReadFileRequest(req)
+				}
+			} else if len(rawMessage) == 1 && rawMessage["file_id"] != nil {
+				// GET_FILE request (new) - only has file_id field
+				var req GetFileReq
+				jsonBytes, err := json.Marshal(rawMessage)
+				if err == nil {
+					err = json.Unmarshal(jsonBytes, &req)
+					if err == nil {
+						if h.logger != nil {
+							h.logger.Log("TCP_GET_FILE_REQUEST", fmt.Sprintf("Received GET_FILE request for %s", req.FileID))
+						}
+						resp = h.getHandler.HandleGetFile(req)
+					}
+				}
+			} else {
+				// READ_FILE request (legacy)
+				var req ReadFileReq
+				jsonBytes, err := json.Marshal(rawMessage)
+				if err == nil {
+					err = json.Unmarshal(jsonBytes, &req)
+					if err == nil {
+						if h.logger != nil {
+							h.logger.Log("TCP_READ_FILE_REQUEST", fmt.Sprintf("Received READ_FILE request for %s", req.FileID))
+						}
+						resp = h.getHandler.HandleReadFile(req)
+					}
 				}
 			}
 		}
@@ -267,4 +302,22 @@ func (h *FileSystemHandler) HandleTCPConnection(conn net.Conn) {
 	if h.logger != nil {
 		h.logger.Log("TCP_CONNECTION_CLOSED", fmt.Sprintf("Closed TCP connection from %s", conn.RemoteAddr()))
 	}
+}
+
+// handleWriteMetaTCP processes WRITE_META requests via TCP
+func (h *FileSystemHandler) handleWriteMetaTCP(req WriteMetaReq) WriteMetaResp {
+	// Write metadata to local store
+	err := h.localStore.WriteMeta(req.FileID, req.Meta)
+	if err != nil {
+		if h.logger != nil {
+			h.logger.Log("WRITE_META_ERROR", fmt.Sprintf("Failed to write metadata for %s: %v", req.FileID, err))
+		}
+		return WriteMetaResp{OK: false, Err: err.Error()}
+	}
+
+	if h.logger != nil {
+		h.logger.Log("WRITE_META_SUCCESS", fmt.Sprintf("Written metadata for %s (length=%d, appends=%d)", req.FileID, req.Meta.Length, len(req.Meta.Appends)))
+	}
+
+	return WriteMetaResp{OK: true}
 }

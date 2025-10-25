@@ -13,6 +13,8 @@ import (
 // FileSystem is the main coordinator for all file operations
 type FileSystem struct {
 	createCoordinator *CreateCoordinator
+	getCoordinator    *GetCoordinator
+	appendCoordinator *AppendCoordinator
 	handler           *FileSystemHandler
 	localStore        LocalStore
 	routingManager    *routing.RoutingManager
@@ -45,15 +47,21 @@ func NewFileSystem(udpServer *network.UDPServer, nodeIDStr string, logger *logge
 
 	// Create coordinators
 	createCoordinator := NewCreateCoordinator(routingManager, rpcClient, logger)
+	getCoordinator := NewGetCoordinator(routingManager, rpcClient, localStore, logger)
+	appendCoordinator := NewAppendCoordinator(routingManager, rpcClient, logger)
 
 	// Create handlers
 	createHandler := NewCreateHandler(localStore, logger)
+	getHandler := NewGetHandler(localStore, logger)
+	appendHandler := NewAppendHandler(localStore, logger)
 
 	// Create unified handler
-	handler := NewFileSystemHandler(createHandler, localStore, logger)
+	handler := NewFileSystemHandler(createHandler, getHandler, appendHandler, localStore, logger)
 
 	return &FileSystem{
 		createCoordinator: createCoordinator,
+		getCoordinator:    getCoordinator,
+		appendCoordinator: appendCoordinator,
 		handler:           handler,
 		localStore:        localStore,
 		routingManager:    routingManager,
@@ -96,6 +104,16 @@ func (fs *FileSystem) HandleTCPConnections() {
 // CreateFile initiates CREATE operation
 func (fs *FileSystem) CreateFile(filename string, data []byte) error {
 	return fs.createCoordinator.CreateFile(filename, data)
+}
+
+// GetFile initiates GET operation
+func (fs *FileSystem) GetFile(filename string) ([]byte, error) {
+	return fs.getCoordinator.GetFile(filename)
+}
+
+// AppendFile initiates APPEND operation
+func (fs *FileSystem) AppendFile(filename string, data []byte) error {
+	return fs.appendCoordinator.AppendFile(filename, data)
 }
 
 // HandleMessage processes incoming messages

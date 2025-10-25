@@ -1,0 +1,1192 @@
+# HyDFS File Operations Module Documentation
+
+## Overview
+
+The File Operations module is the core component of HyDFS Module 3 that implements distributed file operations with consistency guarantees. This module includes CREATE, GET, and APPEND operations that ensure files are created, retrieved, and modified across multiple replicas with proper quorum-based consensus, duplicate file prevention, freshness-based replica selection, and eventual consistency.
+
+## Table of Contents
+
+1. [Architecture Overview](#architecture-overview)
+2. [Component Breakdown](#component-breakdown)
+3. [Data Flow](#data-flow)
+4. [Implementation Details](#implementation-details)
+5. [Error Handling](#error-handling)
+6. [Integration Points](#integration-points)
+7. [Configuration](#configuration)
+8. [Testing & Debugging](#testing--debugging)
+9. [GET Operation Documentation](#get-operation-documentation)
+10. [APPEND Operation Documentation](#append-operation-documentation)
+11. [Performance Analysis](#performance-analysis)
+12. [Future Enhancements](#future-enhancements)
+
+## Architecture Overview
+
+The File Operations module follows a **coordinator-replica pattern** with the following key principles:
+
+- **Distributed Consensus**: Uses quorum-based replication (N=3, W=2, R=2)
+- **Consistent Hashing**: Files are placed on replicas using consistent hashing
+- **Hybrid Communication**: TCP for file operations, UDP for gossip
+- **Local Storage**: Each node maintains its own file system
+- **Duplicate Prevention**: Files cannot be created if they already exist
+- **Freshness Selection**: GET operations select the replica with the highest LastUpdateTS
+- **File Reconstruction**: Each replica reconstructs complete files locally before sending
+- **Eventual Consistency**: APPEND operations maintain per-client ordering and eventual consistency
+- **Local Metadata Updates**: Each replica handles its own metadata updates independently
+
+### High-Level Architecture
+
+#### CREATE Operation Flow
+1. Coordinator computes file hash and resolves replica locations
+2. Coordinator sends CREATE requests to all replicas via TCP
+3. Each replica checks if file exists, writes file data and metadata if not
+4. Coordinator collects responses and checks quorum (W=2 successes)
+5. Returns success if quorum met, error otherwise
+
+#### GET Operation Flow
+1. Coordinator computes file hash and resolves replica locations
+2. Coordinator sends GET requests to all replicas via TCP in parallel
+3. Each replica reads metadata, reconstructs complete file with appends
+4. Each replica returns complete file data with LastUpdateTS
+5. Coordinator selects replica with highest LastUpdateTS
+6. Returns file data from selected replica
+
+#### APPEND Operation Flow
+1. Coordinator computes file hash and resolves replica locations
+2. Coordinator generates unique timestamp and client ID
+3. Coordinator sends APPEND requests to all replicas via TCP
+4. Each replica writes append data to separate file and updates local metadata
+5. Coordinator collects responses and checks quorum (W=2 successes)
+6. Returns success if quorum met, error otherwise
+
+## Component Breakdown
+
+### 1. CreateCoordinator (`create.go`)
+
+**Purpose**: Orchestrates the distributed CREATE operation from the client side.
+
+**Key Responsibilities**:
+- Resolve replica locations using consistent hashing
+- Send CREATE requests to all replicas
+- Collect responses and enforce quorum
+- Handle failures and retries
+
+**Core Functions**:
+
+```go
+type CreateCoordinator struct {
+    routingManager *routing.RoutingManager  // Module 2 integration
+    rpcClient      *RPCClient               // TCP communication
+    logger         *logger.Logger
+}
+
+func (cc *CreateCoordinator) CreateFile(filename string, data []byte) error
+```
+
+**Algorithm**:
+1. Compute file hash using consistent hashing
+2. Check if membership ring is empty
+3. Resolve replica locations (N=3 replicas)
+4. Send CREATE requests to ALL replicas via TCP
+5. Collect responses and count successes
+6. Check quorum: require W=2 successes out of N=3 replicas
+7. Return success if quorum met, error otherwise
+
+### 2. CreateHandler (`create.go`)
+
+**Purpose**: Handles incoming CREATE requests at the replica level.
+
+**Key Responsibilities**:
+- Check if file already exists locally
+- Prevent duplicate file creation
+- Write file data and metadata to disk
+- Return success/failure response
+
+**Core Functions**:
+
+```go
+type CreateHandler struct {
+    localStore LocalStore
+    logger     *logger.Logger
+}
+
+func (ch *CreateHandler) HandleCreateFile(req CreateFileReq) CreateFileResp
+```
+
+**Algorithm**:
+1. Check if file exists using `localStore.FileExists()`
+2. If file exists, return error response
+3. If file doesn't exist:
+   - Write file data to disk using `localStore.WriteFile()`
+   - Create and write metadata using `localStore.WriteMeta()`
+   - Return success response
+
+### 3. GetCoordinator (`get.go`)
+
+**Purpose**: Orchestrates the distributed GET operation from the client side.
+
+**Key Responsibilities**:
+- Resolve replica locations using consistent hashing
+- Send GET requests to all replicas in parallel
+- Collect responses and select freshest copy
+- Handle failures gracefully
+
+**Core Functions**:
+
+```go
+type GetCoordinator struct {
+    routingManager *routing.RoutingManager
+    rpcClient      *RPCClient
+    localStore     LocalStore  // For saving files locally
+    logger         *logger.Logger
+}
+
+func (gc *GetCoordinator) GetFile(filename string) ([]byte, error)
+```
+
+**Algorithm**:
+1. Compute file hash using consistent hashing
+2. Check if membership ring is empty
+3. Resolve replica locations (N=3 replicas)
+4. Send GET requests to ALL replicas via TCP in parallel
+5. Collect responses and filter successful ones
+6. Select replica with highest LastUpdateTS
+7. Return file data from selected replica
+
+### 4. GetHandler (`get.go`)
+
+**Purpose**: Handles incoming GET requests at the replica level.
+
+**Key Responsibilities**:
+- Check if file exists locally
+- Read file metadata and original data
+- Reconstruct complete file with append ordering
+- Return complete file with metadata
+
+**Core Functions**:
+
+```go
+type GetHandler struct {
+    localStore LocalStore
+    logger     *logger.Logger
+}
+
+func (gh *GetHandler) HandleGetFile(req GetFileReq) GetFileResp
+```
+
+**Algorithm**:
+1. Check if file exists using `localStore.FileExists()`
+2. If file doesn't exist, return error response
+3. If file exists:
+   - Read metadata using `localStore.ReadMeta()`
+   - Read original file data using `localStore.ReadFile()`
+   - Reconstruct complete file with append ordering
+   - Return success response with complete file and metadata
+
+### 5. AppendCoordinator (`append.go`)
+
+**Purpose**: Orchestrates the distributed APPEND operation from the client side.
+
+**Key Responsibilities**:
+- Resolve replica locations using consistent hashing
+- Generate unique timestamp and client ID
+- Send APPEND requests to all replicas
+- Collect responses and enforce quorum
+- Handle failures gracefully
+
+**Core Functions**:
+
+```go
+type AppendCoordinator struct {
+    routingManager *routing.RoutingManager
+    rpcClient      *RPCClient
+    logger         *logger.Logger
+}
+
+func (ac *AppendCoordinator) AppendFile(filename string, data []byte) error
+```
+
+**Algorithm**:
+1. Compute file hash using consistent hashing
+2. Check if membership ring is empty
+3. Resolve replica locations (N=3 replicas)
+4. Generate unique timestamp for this append request
+5. Create append filename and client ID
+6. Send APPEND requests to ALL replicas via TCP
+7. Collect responses and count successes
+8. Check quorum: require W=2 successes out of N=3 replicas
+9. Return success if quorum met, error otherwise
+
+### 6. AppendHandler (`append.go`)
+
+**Purpose**: Handles incoming APPEND requests at the replica level.
+
+**Key Responsibilities**:
+- Check if original file exists locally
+- Write append data to separate append file
+- Read current local metadata
+- Update local metadata with new append entry
+- Write updated metadata locally
+
+**Core Functions**:
+
+```go
+type AppendHandler struct {
+    localStore LocalStore
+    logger     *logger.Logger
+}
+
+func (ah *AppendHandler) HandleAppendFile(req AppendFileReq) AppendFileResp
+```
+
+**Algorithm**:
+1. Check if original file exists using `localStore.FileExists()`
+2. If file doesn't exist, return error response
+3. Write append data to separate append file using `localStore.WriteAppendFile()`
+4. Read current local metadata using `localStore.ReadMeta()`
+5. Create append entry with ClientID, Timestamp, Offset, Length, AppendFile
+6. Update local metadata: append to Appends array, add to Length, update LastUpdateTS
+7. Write updated metadata locally using `localStore.WriteMeta()`
+8. Return success response
+
+### 7. RPCClient (`rpc.go`)
+
+**Purpose**: Handles TCP-based communication between coordinator and replicas for CREATE, GET, and APPEND operations.
+
+**Key Responsibilities**:
+- Establish TCP connections to replicas
+- Send JSON-encoded requests
+- Receive and parse JSON responses
+- Handle connection failures
+
+**Core Functions**:
+
+```go
+type RPCClient struct {
+    tcpServer *network.TCPServer
+    logger    *logger.Logger
+}
+
+func (c *RPCClient) SendCreateFileRPC(endpoint routing.Endpoint, req CreateFileReq) CreateFileResp
+func (c *RPCClient) SendGetFileRPC(endpoint routing.Endpoint, req GetFileReq) GetFileResp
+func (c *RPCClient) SendAppendFileRPC(endpoint routing.Endpoint, req AppendFileReq) AppendFileResp
+```
+
+**Algorithm**:
+1. Calculate TCP port (UDP port + 1000)
+2. Establish TCP connection to replica
+3. Encode request as JSON and send
+4. Decode response from JSON
+5. Close connection and return response
+
+### 8. FileSystemHandler (`handler.go`)
+
+**Purpose**: Routes incoming TCP connections to appropriate handlers for CREATE, GET, and APPEND operations.
+
+**Key Responsibilities**:
+- Accept TCP connections
+- Parse incoming JSON requests
+- Route requests to correct handlers
+- Send responses back to clients
+
+**Core Functions**:
+
+```go
+type FileSystemHandler struct {
+    createHandler *CreateHandler
+    getHandler    *GetHandler
+    appendHandler *AppendHandler
+    localStore    LocalStore
+    logger        *logger.Logger
+}
+
+func (h *FileSystemHandler) HandleTCPConnection(conn net.Conn)
+```
+
+**Algorithm**:
+1. Accept TCP connection
+2. Create JSON decoder/encoder
+3. Read raw JSON message
+4. Determine message type based on fields:
+   - Has `data` field + `timestamp` + `append_filename` → APPEND_FILE request
+   - Has `data` field only → CREATE_FILE request
+   - Has `file_id` field only → GET_FILE request
+   - Has `file_id` + other fields → Legacy READ_FILE request
+5. Route to appropriate handler
+6. Send response back
+7. Close connection
+
+### 9. DiskStore (`storage.go`)
+
+**Purpose**: Implements local file system operations including append file management.
+
+**Key Responsibilities**:
+- Create node-specific storage directories
+- Write/read file data and metadata
+- Write/read append file data
+- Check file existence
+- Manage file operations atomically
+
+**Core Functions**:
+
+```go
+type DiskStore struct {
+    baseDir string  // Node-specific directory
+    logger  *logger.Logger
+}
+
+func (ds *DiskStore) WriteFile(fileID string, data []byte) error
+func (ds *DiskStore) ReadFile(fileID string) ([]byte, error)
+func (ds *DiskStore) FileExists(fileID string) bool
+func (ds *DiskStore) WriteMeta(fileID string, meta FileMeta) error
+func (ds *DiskStore) ReadMeta(fileID string) (FileMeta, error)
+func (ds *DiskStore) WriteAppendFile(appendFileID string, data []byte) error
+func (ds *DiskStore) ReadAppendFile(appendFileID string) ([]byte, error)
+func (ds *DiskStore) AppendFileExists(appendFileID string) bool
+func (ds *DiskStore) ListAppendFiles(originalFileID string) []string
+```
+
+**Storage Structure**:
+```
+storage/
+├── 127.0.0.1_5001/
+│   ├── file1.txt.data
+│   ├── file1.txt.meta
+│   ├── file1.txt_client_1234567890_1234567890.data
+│   ├── file1.txt_client_1234567891_1234567891.data
+│   ├── file2.txt.data
+│   └── file2.txt.meta
+├── 127.0.0.1_5002/
+│   └── ...
+└── 127.0.0.1_5003/
+    └── ...
+```
+
+### 10. FileSystem (`filesystem.go`)
+
+**Purpose**: Main orchestrator that wires all components together for CREATE, GET, and APPEND operations.
+
+**Key Responsibilities**:
+- Initialize all components
+- Provide public API for file operations
+- Manage TCP server lifecycle
+- Integrate with other modules
+
+**Core Functions**:
+
+```go
+type FileSystem struct {
+    createCoordinator *CreateCoordinator
+    getCoordinator    *GetCoordinator
+    appendCoordinator *AppendCoordinator
+    handler           *FileSystemHandler
+    localStore        LocalStore
+    routingManager    *routing.RoutingManager
+    tcpServer         *network.TCPServer
+    logger            *logger.Logger
+}
+
+func NewFileSystem(udpServer *network.UDPServer, nodeIDStr string, logger *logger.Logger) *FileSystem
+func (fs *FileSystem) CreateFile(filename string, data []byte) error
+func (fs *FileSystem) GetFile(filename string) ([]byte, error)
+func (fs *FileSystem) AppendFile(filename string, data []byte) error
+```
+
+## Data Flow
+
+### Complete CREATE Operation Flow
+
+1. CLI Client calls `CreateFile("test.txt", data)`
+2. FileSystem delegates to CreateCoordinator
+3. CreateCoordinator resolves replica locations using consistent hashing
+4. CreateCoordinator sends CREATE requests to all replicas via TCP
+5. Each replica checks if file exists, writes file + metadata if not
+6. Each replica returns success/failure response
+7. CreateCoordinator collects responses and checks quorum (W=2 successes)
+8. Returns success if quorum met, error otherwise
+
+### Complete GET Operation Flow
+
+1. CLI Client calls `GetFile("test.txt")`
+2. FileSystem delegates to GetCoordinator
+3. GetCoordinator resolves replica locations using consistent hashing
+4. GetCoordinator sends GET requests to all replicas via TCP in parallel
+5. Each replica reads metadata + original data, reconstructs complete file
+6. Each replica returns complete file data with LastUpdateTS
+7. GetCoordinator selects replica with highest LastUpdateTS
+8. Returns file data from selected replica
+
+### Complete APPEND Operation Flow
+
+1. CLI Client calls `AppendFile("test.txt", data)`
+2. FileSystem delegates to AppendCoordinator
+3. AppendCoordinator resolves replica locations using consistent hashing
+4. AppendCoordinator generates unique timestamp and client ID
+5. AppendCoordinator sends APPEND requests to all replicas via TCP
+6. Each replica writes append data to separate file and updates local metadata
+7. Each replica returns success/failure response
+8. AppendCoordinator collects responses and checks quorum (W=2 successes)
+9. Returns success if quorum met, error otherwise
+
+### Duplicate File Prevention Flow
+
+1. CLI Client calls `CreateFile("existing.txt", data)`
+2. FileSystem delegates to CreateCoordinator
+3. CreateCoordinator sends CREATE requests to all replicas
+4. Each replica checks if file exists → returns "file already exists" error
+5. CreateCoordinator collects responses (all failures)
+6. CreateCoordinator checks quorum (0/3 successes < 2)
+7. Returns error: "file already exists"
+
+## Implementation Details
+
+### Message Types (`types.go`)
+
+```go
+// CREATE operation messages
+type CreateFileReq struct {
+    FileID string `json:"file_id"`  // Filename
+    Data   []byte `json:"data"`     // File content
+}
+
+type CreateFileResp struct {
+    OK  bool   `json:"ok"`           // Success/failure
+    Err string `json:"err,omitempty"` // Error message if failed
+}
+
+// GET operation messages
+type GetFileReq struct {
+    FileID string `json:"file_id"`
+}
+
+type GetFileResp struct {
+    OK           bool   `json:"ok"`
+    Data         []byte `json:"data,omitempty"`
+    LastUpdateTS int64  `json:"last_update_ts,omitempty"`
+    FileLength   int64  `json:"file_length,omitempty"`
+    AppendCount  int    `json:"append_count,omitempty"`
+    Err          string `json:"err,omitempty"`
+}
+
+// APPEND operation messages
+type AppendFileReq struct {
+    FileID        string `json:"file_id"`
+    Data          []byte `json:"data"`
+    Timestamp     int64  `json:"timestamp"`
+    AppendFilename string `json:"append_filename"`
+    ClientID      string `json:"client_id"`
+}
+
+type AppendFileResp struct {
+    OK  bool   `json:"ok"`
+    Err string `json:"err,omitempty"`
+}
+
+// File metadata stored on each replica
+type FileMeta struct {
+    FileID       string        `json:"file_id"`
+    Length       int64         `json:"length"`
+    Appends      []AppendEntry `json:"appends"`
+    LastUpdateTS int64         `json:"last_update_ts"`
+}
+
+// Append entry for tracking individual appends
+type AppendEntry struct {
+    AppendID   string `json:"append_id"`
+    ClientID   string `json:"client_id"`
+    Timestamp  int64  `json:"timestamp"`
+    Offset     int64  `json:"offset"`
+    Length     int64  `json:"length"`
+    AppendFile string `json:"append_file"`
+}
+```
+
+### Port Configuration
+
+- **UDP Port**: Used for gossip protocol (Module 1)
+- **TCP Port**: UDP Port + 1000 (used for file operations)
+- **Example**: Node on UDP port 5001 uses TCP port 6001
+
+### Quorum Configuration
+
+```go
+var DefaultQuorum = Quorum{
+    N: 3,  // Total replicas
+    R: 2,  // Read quorum
+    W: 2,  // Write quorum
+}
+```
+
+- **N=3**: Total number of replicas
+- **W=2**: Minimum replicas that must succeed for write operations
+- **R=2**: Minimum replicas that must respond for read operations
+
+### File Storage Format
+
+Each file is stored as multiple files:
+- **`filename.data`**: Contains the original file content
+- **`filename.meta`**: Contains JSON metadata with append entries
+- **`filename_clientID_timestamp.data`**: Contains individual append data
+
+Example metadata:
+```json
+{
+    "file_id": "test.txt",
+    "length": 1048789,
+    "appends": [
+        {
+            "append_id": "client_1234567890_1234567890",
+            "client_id": "client_1234567890",
+            "timestamp": 1234567890,
+            "offset": 1048576,
+            "length": 75,
+            "append_file": "test.txt_client_1234567890_1234567890"
+        }
+    ],
+    "last_update_ts": 1761344988
+}
+```
+
+## Error Handling
+
+### Error Types and Handling
+
+1. **File Already Exists**
+   - **Detection**: `localStore.FileExists()` returns true
+   - **Response**: `CreateFileResp{OK: false, Err: "file already exists"}`
+   - **Coordinator Action**: Count as failure, check quorum
+
+2. **Network Failures**
+   - **Detection**: TCP connection fails or timeout
+   - **Response**: `CreateFileResp{OK: false, Err: "connection failed"}`
+   - **Coordinator Action**: Count as failure, check quorum
+
+3. **Disk Write Failures**
+   - **Detection**: `os.WriteFile()` returns error
+   - **Response**: `CreateFileResp{OK: false, Err: "disk write failed"}`
+   - **Coordinator Action**: Count as failure, check quorum
+
+4. **Quorum Not Met**
+   - **Detection**: Success count < W (write quorum)
+   - **Response**: Return error to client
+   - **Example**: Only 1/3 replicas succeed, need 2/3
+
+5. **Original File Not Found (APPEND)**
+   - **Detection**: `localStore.FileExists()` returns false
+   - **Response**: `AppendFileResp{OK: false, Err: "original file not found"}`
+   - **Coordinator Action**: Count as failure, check quorum
+
+6. **Metadata Read Failure (APPEND)**
+   - **Detection**: `localStore.ReadMeta()` returns error
+   - **Response**: `AppendFileResp{OK: false, Err: "metadata read failed"}`
+   - **Coordinator Action**: Count as failure, check quorum
+
+7. **Metadata Write Failure (APPEND)**
+   - **Detection**: `localStore.WriteMeta()` returns error
+   - **Response**: `AppendFileResp{OK: false, Err: "metadata write failed"}`
+   - **Coordinator Action**: Count as failure, check quorum
+
+### Error Recovery
+
+- **No Retries**: CREATE operations are not retried (idempotent)
+- **Graceful Degradation**: System continues operating with fewer replicas
+- **Logging**: All errors are logged with context for debugging
+
+## Integration Points
+
+### Module 1 Integration (Membership)
+
+```go
+// Subscribe to membership changes
+func (fs *FileSystem) SubscribeToMembershipChanges(gossipNode *membership.GossipNode) {
+    fs.routingManager.SubscribeToMembershipChanges(gossipNode)
+}
+```
+
+- **Membership Updates**: Routing manager receives membership changes via channels
+- **Ring Updates**: Consistent hash ring is updated when nodes join/leave
+- **Replica Resolution**: New replica locations are computed automatically
+
+### Module 2 Integration (Routing)
+
+```go
+// Get replica locations for a file
+replicaIDs, endpoints := cc.routingManager.GetReplicas(filename)
+```
+
+- **Consistent Hashing**: Files are mapped to replicas using SHA1 hash
+- **Ring Management**: Routing manager maintains sorted list of alive nodes
+- **Replica Selection**: First N successors are selected as replicas
+
+### Network Integration
+
+```go
+// TCP server for file operations
+tcpServer := network.NewTCPServer(tcpPort, logger)
+
+// UDP server for gossip (handled by Module 1)
+udpServer := network.NewUDPServer(udpPort)
+```
+
+- **Hybrid Communication**: TCP for file operations, UDP for gossip
+- **Port Management**: TCP port = UDP port + 1000
+- **Connection Handling**: Each TCP connection handles one request-response pair
+
+## Configuration
+
+### Environment Variables
+
+- **Storage Directory**: `./storage` (configurable)
+- **Log Directory**: `./logs` (configurable)
+- **TCP Port Offset**: +1000 from UDP port (hardcoded)
+
+### Node Configuration
+
+```go
+// Node ID format: "IP:Port:Timestamp"
+nodeID := "127.0.0.1:5001:1703123456"
+
+// Storage directory: "storage/IP_PORT/"
+storageDir := "storage/127.0.0.1_5001"
+
+// TCP port: UDP port + 1000
+tcpPort := 5001 + 1000  // = 6001
+```
+
+### Quorum Configuration
+
+```go
+// Default quorum settings
+quorum := Quorum{
+    N: 3,  // Total replicas
+    R: 2,  // Read quorum
+    W: 2,  // Write quorum
+}
+```
+
+## Testing & Debugging
+
+### Logging
+
+All operations are logged with structured format:
+```
+[timestamp] [duration] [node_id] [event_type] [message]
+```
+
+**Key Log Events**:
+
+**CREATE Operations**:
+- `CREATE_START`: Coordinator begins CREATE operation
+- `CREATE_REPLICA_SUCCESS`: Replica successfully created file
+- `CREATE_REPLICA_FAILED`: Replica failed to create file
+- `CREATE_SUCCESS`: Coordinator completed CREATE operation
+- `CREATE_QUORUM_FAILED`: Quorum not met
+- `CREATE_FILE_EXISTS`: File already exists on replica
+- `TCP_CREATE_REQUEST`: Received CREATE request via TCP
+
+**GET Operations**:
+- `GET_START`: Coordinator begins GET operation
+- `GET_REPLICA_SUCCESS`: Replica successfully returned file
+- `GET_REPLICA_FAILED`: Replica failed to return file
+- `GET_SELECTED_REPLICA`: Coordinator selected freshest replica
+- `GET_SUCCESS`: Coordinator completed GET operation
+- `GET_FILE_NOT_FOUND`: File not found on replica
+- `GET_FILE_SUCCESS`: Replica successfully reconstructed file
+- `TCP_GET_FILE_REQUEST`: Received GET request via TCP
+
+**APPEND Operations**:
+- `APPEND_START`: Coordinator begins APPEND operation
+- `APPEND_REPLICA_SUCCESS`: Replica successfully appended data
+- `APPEND_REPLICA_FAILED`: Replica failed to append data
+- `APPEND_SUCCESS`: Coordinator completed APPEND operation
+- `APPEND_QUORUM_FAILED`: Quorum not met for append
+- `APPEND_FILE_NOT_FOUND`: Original file not found on replica
+- `APPEND_FILE_SUCCESS`: Replica successfully created append file and updated metadata
+- `TCP_APPEND_REQUEST`: Received APPEND request via TCP
+
+**Common Events**:
+- `TCP_RESPONSE_SENT`: Sent response via TCP
+- `RPC_SEND_GET_FILE_TCP`: Sending GET request via TCP
+- `RPC_RECEIVED_RESPONSE`: Received response from replica
+
+### Testing Commands
+
+```bash
+# Start introducer
+./hydfs -id="127.0.0.1:5000:1703123456" -port=5000 -introducer=true
+
+# Start nodes
+./hydfs -id="127.0.0.1:5001:1703123457" -port=5001 -introducer=false -introducer-host=127.0.0.1 -introducer-port=5000
+./hydfs -id="127.0.0.1:5002:1703123458" -port=5002 -introducer=false -introducer-host=127.0.0.1 -introducer-port=5000
+./hydfs -id="127.0.0.1:5003:1703123459" -port=5003 -introducer=false -introducer-host=127.0.0.1 -introducer-port=5000
+
+# Test CREATE operation
+> join
+> create test_10mb.txt remote_file.txt
+
+# Test APPEND operation
+> append append1.txt remote_file.txt
+> append append2.txt remote_file.txt
+> append append3.txt remote_file.txt
+
+# Test GET operation
+> get remote_file.txt localcopy.txt
+```
+
+### Debugging Tips
+
+1. **Check Logs**: Each node logs to its own file in `logs/`
+2. **Verify Storage**: Check `storage/IP_PORT/` directories for files
+3. **Network Issues**: Look for `RPC_CONNECT_ERROR` or `TCP_DECODE_ERROR`
+4. **Quorum Issues**: Look for `CREATE_QUORUM_FAILED` events
+5. **File Conflicts**: Look for `CREATE_FILE_EXISTS` events
+
+### Common Issues
+
+**CREATE Operation Issues**:
+1. **"Ring is empty"**: Membership not established, run `join` command
+2. **"Quorum not met"**: Not enough replicas available or responding
+3. **"File already exists"**: Trying to create duplicate file
+4. **"Connection failed"**: Network issues or replica not running
+5. **"TCP decode error"**: JSON parsing issues in message handling
+
+**GET Operation Issues**:
+1. **"File not found on any replica"**: File doesn't exist in the system
+2. **"Ring is empty"**: Membership not established, run `join` command
+3. **"No replicas found"**: Consistent hashing couldn't find replicas
+4. **"Failed to reconstruct file"**: Metadata corruption or append issues
+5. **"Connection failed"**: Network issues or replica not running
+
+**APPEND Operation Issues**:
+1. **"Original file not found"**: Trying to append to non-existent file
+2. **"Ring is empty"**: Membership not established, run `join` command
+3. **"Quorum not met"**: Not enough replicas available or responding
+4. **"Metadata read failed"**: Corrupted metadata on replica
+5. **"Metadata write failed"**: Disk write issues on replica
+6. **"Connection failed"**: Network issues or replica not running
+
+## APPEND Operation Documentation
+
+### Overview
+
+The APPEND operation implements distributed file appending with eventual consistency guarantees. This implementation uses a **local metadata update approach** where each replica handles its own metadata updates independently, ensuring per-client append ordering and eventual consistency across all replicas.
+
+### Key Design Principles
+
+1. **Local Metadata Updates**: Each replica updates its own metadata independently
+2. **Per-Client Ordering**: Timestamps ensure ordering within the same client
+3. **Eventual Consistency**: All replicas eventually converge to identical state
+4. **Separate Append Files**: Each append is stored in its own file
+5. **Quorum-Based Writes**: Requires W replicas to succeed before completion
+
+### Append File Naming Convention
+
+Append files follow the naming pattern: `{original_filename}_{clientID}_{timestamp}.data`
+
+Example: `test.txt_client_1761353116237709000_1761353116237708000.data`
+
+### Metadata Accumulation Algorithm
+
+The `HandleAppendFile` function implements the core metadata update logic:
+
+```go
+func (ah *AppendHandler) HandleAppendFile(req AppendFileReq) AppendFileResp {
+    // 1. Check if original file exists
+    if !ah.localStore.FileExists(req.FileID) {
+        return AppendFileResp{OK: false, Err: "original file not found"}
+    }
+    
+    // 2. Write append data to separate append file
+    err := ah.localStore.WriteAppendFile(req.AppendFilename, req.Data)
+    if err != nil {
+        return AppendFileResp{OK: false, Err: err.Error()}
+    }
+    
+    // 3. Read current local metadata
+    currentMeta, err := ah.localStore.ReadMeta(req.FileID)
+    if err != nil {
+        return AppendFileResp{OK: false, Err: err.Error()}
+    }
+    
+    // 4. Create append entry
+    appendEntry := AppendEntry{
+        AppendID:   fmt.Sprintf("%s_%d", req.ClientID, req.Timestamp),
+        ClientID:   req.ClientID,
+        Timestamp:  req.Timestamp,
+        Offset:     currentMeta.Length, // Use local metadata length
+        Length:     int64(len(req.Data)),
+        AppendFile: req.AppendFilename,
+    }
+    
+    // 5. Update local metadata
+    currentMeta.Appends = append(currentMeta.Appends, appendEntry)
+    currentMeta.Length += int64(len(req.Data))
+    currentMeta.LastUpdateTS = time.Now().Unix()
+    
+    // 6. Write updated metadata locally
+    err = ah.localStore.WriteMeta(req.FileID, currentMeta)
+    if err != nil {
+        return AppendFileResp{OK: false, Err: err.Error()}
+    }
+    
+    return AppendFileResp{OK: true}
+}
+```
+
+### Per-Client Ordering Guarantee
+
+The system guarantees per-client append ordering through:
+
+1. **Coordinator-Generated Timestamps**: Each append gets a unique timestamp from the coordinator
+2. **Client ID Tracking**: Each append is associated with a client ID
+3. **Timestamp-Based Sorting**: During file reconstruction, appends are sorted by (ClientID, Timestamp)
+
+### Eventual Consistency Mechanism
+
+The system achieves eventual consistency through:
+
+1. **Independent Metadata Updates**: Each replica updates its metadata independently
+2. **Consistent Append Tracking**: All replicas receive the same ClientID and Timestamp
+3. **Future Merge Operation**: Background merge will reconcile differences between replicas
+
+### File Reconstruction with Appends
+
+The GET operation reconstructs complete files by:
+
+1. Reading original file data
+2. Reading metadata with append entries
+3. Sorting appends by (ClientID, Timestamp)
+4. Reading each append file and appending to original data
+5. Returning complete reconstructed file
+
+### Error Handling
+
+#### Original File Not Found
+- **Detection**: `localStore.FileExists()` returns false
+- **Response**: `AppendFileResp{OK: false, Err: "original file not found"}`
+- **Coordinator Action**: Count as failure, check quorum
+
+#### Metadata Read Failure
+- **Detection**: `localStore.ReadMeta()` returns error
+- **Response**: `AppendFileResp{OK: false, Err: "metadata read failed"}`
+- **Coordinator Action**: Count as failure, check quorum
+
+#### Metadata Write Failure
+- **Detection**: `localStore.WriteMeta()` returns error
+- **Response**: `AppendFileResp{OK: false, Err: "metadata write failed"}`
+- **Coordinator Action**: Count as failure, check quorum
+
+### Performance Characteristics
+
+#### Latency
+- **Parallel Requests**: All replicas contacted simultaneously
+- **Local Metadata Updates**: No centralized metadata management
+- **Network Bound**: Limited by slowest replica response
+
+#### Throughput
+- **Quorum-Based**: Requires W replicas to succeed
+- **Independent Processing**: Each replica processes independently
+- **No Centralized Bottlenecks**: No single point of failure
+
+#### Scalability
+- **Replica Count**: Fixed at N=3 (configurable)
+- **Append File Size**: Limited by memory and network capacity
+- **Metadata Growth**: Append entries accumulate over time
+
+### Testing & Validation
+
+#### Test Scenarios
+
+1. **Basic APPEND**: Append data to existing file
+2. **Multiple Appends**: Append multiple times to same file
+3. **Per-Client Ordering**: Verify ordering within same client
+4. **Original File Not Found**: Attempt to append to non-existent file
+5. **Quorum Failures**: Some replicas fail, others succeed
+
+#### Log Events
+
+**Key Log Events for APPEND Operations**:
+- `APPEND_START`: Coordinator begins APPEND operation
+- `APPEND_REPLICA_SUCCESS`: Replica successfully appended data
+- `APPEND_REPLICA_FAILED`: Replica failed to append data
+- `APPEND_SUCCESS`: Coordinator completed APPEND operation
+- `APPEND_QUORUM_FAILED`: Quorum not met for append
+- `APPEND_FILE_NOT_FOUND`: Original file not found on replica
+- `APPEND_FILE_SUCCESS`: Replica successfully created append file and updated metadata
+- `TCP_APPEND_REQUEST`: Received APPEND request via TCP
+
+#### Example Log Output
+
+```
+[19:45:16.243] [APPEND_START] Appending to file 'test.txt' (ID=5787706880973229383) on 3 replicas as 'test.txt_client_1761353116237709000_1761353116237708000'
+[19:45:16.244] [APPEND_REPLICA_SUCCESS] Replica 1 (NodeID=6688985890421579287) appended successfully to test.txt_client_1761353116237709000_1761353116237708000
+[19:45:16.244] [APPEND_REPLICA_SUCCESS] Replica 2 (NodeID=9361107415331390734) appended successfully to test.txt_client_1761353116237709000_1761353116237708000
+[19:45:16.245] [APPEND_REPLICA_SUCCESS] Replica 3 (NodeID=13801719715083460484) appended successfully to test.txt_client_1761353116237709000_1761353116237708000
+[19:45:16.245] [APPEND_SUCCESS] Appended 75 bytes to 'test.txt' as 'test.txt_client_1761353116237709000_1761353116237708000' (timestamp=1761353116237708000) on 3/3 replicas
+```
+
+### CLI Integration
+
+The APPEND operation is integrated into the CLI with the following command:
+
+```bash
+> append <localfile> <remotefile>
+```
+
+**Example Usage**:
+```bash
+# Create a file first
+> create test_10mb.txt remote_file.txt
+Successfully created 'remote_file.txt' (10485760 bytes)
+
+# Append data to the file
+> append append1.txt remote_file.txt
+Successfully appended 'append1.txt' (75 bytes) -> 'remote_file.txt'
+
+# Append more data
+> append append2.txt remote_file.txt
+Successfully appended 'append2.txt' (65 bytes) -> 'remote_file.txt'
+
+# Get the complete file
+> get remote_file.txt localcopy.txt
+Successfully retrieved 'remote_file.txt' (10485900 bytes) -> 'localcopy.txt'
+```
+
+### Comparison with Traditional Append Systems
+
+| Aspect | Traditional Append | HyDFS APPEND |
+|--------|-------------------|--------------|
+| **Metadata Management** | Centralized | Local per replica |
+| **Consistency** | Strong | Eventual |
+| **Ordering** | Global | Per-client |
+| **Fault Tolerance** | Single point of failure | Distributed |
+| **Merge Operation** | Not needed | Required for convergence |
+
+## Performance Considerations
+
+### File Size Limits
+
+- **TCP Buffer**: Limited by TCP buffer sizes
+- **Memory Usage**: Large files are loaded entirely into memory
+- **Network Timeout**: No explicit timeouts (relies on TCP defaults)
+
+### Scalability
+
+- **Replica Count**: Fixed at N=3 (configurable)
+- **Concurrent Operations**: Each TCP connection handles one operation
+- **Storage**: Each node maintains its own file system
+
+### Optimization Opportunities
+
+1. **Chunked Transfer**: For very large files (>100MB)
+2. **Connection Pooling**: Reuse TCP connections
+3. **Async Operations**: Parallel replica operations
+4. **Compression**: Compress file data before transfer
+
+## GET Operation Documentation
+
+### Overview
+
+The GET operation implements distributed file retrieval with freshness-based replica selection. Unlike traditional quorum-based reads, this implementation uses a **replica reconstruction approach** where each replica reconstructs the complete file locally and sends it back to the coordinator, which then selects the freshest copy based on LastUpdateTS.
+
+### Key Design Principles
+
+1. **Parallel Replica Requests**: All replicas are contacted simultaneously
+2. **Local File Reconstruction**: Each replica reconstructs the complete file locally
+3. **Freshness Selection**: Coordinator selects replica with highest LastUpdateTS
+4. **No Quorum Requirement**: Any successful replica response is sufficient
+5. **Client Append Ordering**: Maintains per-client append ordering during reconstruction
+
+### File Reconstruction Algorithm
+
+The `reconstructFileWithAppends` function implements the core reconstruction logic:
+
+```go
+func (gh *GetHandler) reconstructFileWithAppends(originalData []byte, appends []AppendEntry) ([]byte, error) {
+    if len(appends) == 0 {
+        return originalData, nil
+    }
+
+    // Sort appends by (ClientID, Counter) to maintain per-client ordering
+    sortedAppends := make([]AppendEntry, len(appends))
+    copy(sortedAppends, appends)
+
+    sort.Slice(sortedAppends, func(i, j int) bool {
+        if sortedAppends[i].ClientID == sortedAppends[j].ClientID {
+            return sortedAppends[i].Counter < sortedAppends[j].Counter
+        }
+        return sortedAppends[i].ClientID < sortedAppends[j].ClientID
+    })
+
+    // Start with original data
+    completeFile := make([]byte, len(originalData))
+    copy(completeFile, originalData)
+
+    // Apply appends in order
+    for _, appendEntry := range sortedAppends {
+        appendData := []byte(fmt.Sprintf("APPEND_%s_%d", appendEntry.ClientID, appendEntry.Counter))
+        completeFile = append(completeFile, appendData...)
+    }
+
+    return completeFile, nil
+}
+```
+
+### LastUpdateTS Mechanism
+
+The LastUpdateTS field ensures freshness selection:
+
+1. **CREATE Operations**: Set LastUpdateTS to current timestamp
+2. **APPEND Operations**: Update LastUpdateTS on each append
+3. **GET Operations**: Compare LastUpdateTS across replicas
+4. **Selection**: Choose replica with highest LastUpdateTS
+
+### Error Handling
+
+#### File Not Found
+- **Detection**: `localStore.FileExists()` returns false
+- **Response**: `GetFileResp{OK: false, Err: "file not found"}`
+- **Coordinator Action**: Count as failure, continue with other replicas
+
+#### Metadata Corruption
+- **Detection**: `localStore.ReadMeta()` returns error
+- **Response**: `GetFileResp{OK: false, Err: "metadata not found"}`
+- **Coordinator Action**: Count as failure, continue with other replicas
+
+#### File Reconstruction Failure
+- **Detection**: `reconstructFileWithAppends()` returns error
+- **Response**: `GetFileResp{OK: false, Err: "failed to reconstruct file"}`
+- **Coordinator Action**: Count as failure, continue with other replicas
+
+#### No Successful Replicas
+- **Detection**: All replicas fail or return errors
+- **Response**: Return error to client
+- **Example**: All 3 replicas fail, no file data available
+
+### Performance Characteristics
+
+#### Latency
+- **Parallel Requests**: All replicas contacted simultaneously
+- **Network Bound**: Limited by slowest replica response
+- **Reconstruction Time**: Minimal overhead for files without appends
+
+#### Throughput
+- **No Quorum Wait**: First successful response can be used
+- **Bandwidth**: Each replica sends complete file
+- **Memory**: Complete file loaded into memory per replica
+
+#### Scalability
+- **Replica Count**: Fixed at N=3 (configurable)
+- **File Size**: Limited by memory and network capacity
+- **Concurrent Operations**: Each TCP connection handles one operation
+
+### Testing & Validation
+
+#### Test Scenarios
+
+1. **Basic GET**: Retrieve file created with CREATE operation
+2. **File Not Found**: Attempt to get non-existent file
+3. **Partial Failures**: Some replicas fail, others succeed
+4. **All Failures**: All replicas fail
+5. **Freshness Selection**: Files with different LastUpdateTS values
+
+#### Log Events
+
+**Key Log Events for GET Operations**:
+- `GET_START`: Coordinator begins GET operation
+- `GET_REPLICA_SUCCESS`: Replica successfully returned file
+- `GET_REPLICA_FAILED`: Replica failed to return file
+- `GET_SELECTED_REPLICA`: Coordinator selected freshest replica
+- `GET_SUCCESS`: Coordinator completed GET operation
+- `GET_FILE_NOT_FOUND`: File not found on replica
+- `GET_FILE_SUCCESS`: Replica successfully reconstructed file
+- `TCP_GET_FILE_REQUEST`: Received GET request via TCP
+
+#### Example Log Output
+
+```
+[18:25:31.362] [GET_START] Getting file 'test.txt' (ID=6955969135333503704) from 3 replicas
+[18:25:31.440] [GET_REPLICA_SUCCESS] Replica 1 (NodeID=9361107415331390734) returned file (length=10485760, appends=0)
+[18:25:31.506] [GET_REPLICA_SUCCESS] Replica 2 (NodeID=13801719715083460484) returned file (length=10485760, appends=0)
+[18:25:31.567] [GET_REPLICA_SUCCESS] Replica 3 (NodeID=13955407534250859226) returned file (length=10485760, appends=0)
+[18:25:31.567] [GET_SELECTED_REPLICA] Selected replica with LastUpdateTS=1761348287, length=10485760, appends=0
+[18:25:31.567] [GET_SUCCESS] Retrieved file 'test.txt' (10485760 bytes, 0 appends) from 3/3 replicas
+```
+
+### CLI Integration
+
+The GET operation is integrated into the CLI with the following command:
+
+```bash
+> get <remotefile> <localfile>
+```
+
+**Example Usage**:
+```bash
+# Create a file first
+> create test_10mb.txt remote_file.txt
+Successfully created 'remote_file.txt' (10485760 bytes)
+
+# Get the file back
+> get remote_file.txt localcopy.txt
+Successfully retrieved 'remote_file.txt' (10485760 bytes) -> 'localcopy.txt'
+```
+
+### Comparison with Traditional Quorum Reads
+
+| Aspect | Traditional Quorum | HyDFS GET |
+|--------|-------------------|-----------|
+| **Replica Selection** | Any R replicas | All N replicas |
+| **File Reconstruction** | Coordinator | Each replica |
+| **Freshness** | No guarantee | LastUpdateTS-based |
+| **Latency** | R replicas | Slowest replica |
+| **Bandwidth** | R × file_size | N × file_size |
+| **Consistency** | Eventual | Eventual + freshness |
+
+## Performance Analysis
+
+### Measured Performance
+
+Based on testing with 10MB files:
+
+- **Total Operation Time**: ~205ms
+- **Success Rate**: 100% (3/3 replicas)
+- **File Size**: 10,485,760 bytes
+- **Network Protocol**: TCP (reliable)
+- **Replica Selection**: All replicas had identical LastUpdateTS
+
+### Performance Bottlenecks
+
+1. **Network Latency**: TCP connection establishment
+2. **File Size**: Large files require more bandwidth
+3. **Memory Usage**: Complete file loaded into memory
+4. **Disk I/O**: Reading original file + metadata
+
+### Optimization Opportunities
+
+1. **Chunked Transfer**: For very large files (>100MB)
+2. **Connection Pooling**: Reuse TCP connections
+3. **Compression**: Compress file data before transfer
+4. **Caching**: Cache frequently accessed files
+5. **Parallel Processing**: Process multiple files simultaneously
+
+## Future Enhancements
+
+### Planned Features
+
+1. **MERGE Operation**: Merge append logs across replicas for convergence
+2. **DELETE Operation**: Implement file deletion
+3. **Replication**: Handle replica failures and re-replication
+4. **Versioning**: Track file versions and history
+5. **Background Merge**: Automatic periodic merging of append logs
+
+### Architecture Improvements
+
+1. **Request Batching**: Batch multiple operations
+2. **Pipelining**: Pipeline requests to replicas
+3. **Caching**: Add local caching for frequently accessed files
+4. **Compression**: Add compression for network transfers
+5. **Streaming**: Stream large files instead of loading into memory
+
+---
+
+This documentation provides a complete understanding of both CREATE and GET module implementations, enabling developers and LLMs to understand, maintain, and extend the system effectively.

@@ -22,6 +22,13 @@ type LocalStore interface {
 	ReadMeta(fileID string) (FileMeta, error)
 	MetaExists(fileID string) bool
 
+	// Append file methods
+	WriteAppendFile(appendFileID string, data []byte) error
+	ReadAppendFile(appendFileID string) ([]byte, error)
+	AppendFileExists(appendFileID string) bool
+	DeleteAppendFile(appendFileID string) error
+	ListAppendFiles(originalFileID string) []string
+
 	ListFiles() []string
 	GetStoragePath() string
 }
@@ -175,4 +182,73 @@ func (ds *DiskStore) ListFiles() []string {
 // GetStoragePath returns the storage directory path
 func (ds *DiskStore) GetStoragePath() string {
 	return ds.baseDir
+}
+
+// WriteAppendFile writes append data to disk
+func (ds *DiskStore) WriteAppendFile(appendFileID string, data []byte) error {
+	filePath := filepath.Join(ds.baseDir, appendFileID+".data")
+
+	err := os.WriteFile(filePath, data, 0644)
+	if err != nil {
+		return fmt.Errorf("failed to write append file %s: %w", appendFileID, err)
+	}
+
+	if ds.logger != nil {
+		ds.logger.Log("STORAGE_WRITE_APPEND_FILE", fmt.Sprintf("Written append file %s (%d bytes) to %s", appendFileID, len(data), filePath))
+	}
+
+	return nil
+}
+
+// ReadAppendFile reads append data from disk
+func (ds *DiskStore) ReadAppendFile(appendFileID string) ([]byte, error) {
+	filePath := filepath.Join(ds.baseDir, appendFileID+".data")
+
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read append file %s: %w", appendFileID, err)
+	}
+
+	return data, nil
+}
+
+// AppendFileExists checks if append file exists
+func (ds *DiskStore) AppendFileExists(appendFileID string) bool {
+	filePath := filepath.Join(ds.baseDir, appendFileID+".data")
+	_, err := os.Stat(filePath)
+	return err == nil
+}
+
+// DeleteAppendFile deletes append file
+func (ds *DiskStore) DeleteAppendFile(appendFileID string) error {
+	filePath := filepath.Join(ds.baseDir, appendFileID+".data")
+
+	err := os.Remove(filePath)
+	if err != nil {
+		return fmt.Errorf("failed to delete append file %s: %w", appendFileID, err)
+	}
+
+	if ds.logger != nil {
+		ds.logger.Log("STORAGE_DELETE_APPEND_FILE", fmt.Sprintf("Deleted append file %s", appendFileID))
+	}
+
+	return nil
+}
+
+// ListAppendFiles returns all append file IDs for a given original file
+func (ds *DiskStore) ListAppendFiles(originalFileID string) []string {
+	pattern := filepath.Join(ds.baseDir, originalFileID+"_*.data")
+	files, err := filepath.Glob(pattern)
+	if err != nil {
+		return []string{}
+	}
+
+	var appendFileIDs []string
+	for _, file := range files {
+		base := filepath.Base(file)
+		appendFileID := base[:len(base)-5] // Remove ".data" extension
+		appendFileIDs = append(appendFileIDs, appendFileID)
+	}
+
+	return appendFileIDs
 }
