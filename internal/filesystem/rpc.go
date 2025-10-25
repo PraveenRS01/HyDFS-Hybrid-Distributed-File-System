@@ -292,3 +292,53 @@ func (c *RPCClient) SendAppendFileRPC(endpoint routing.Endpoint, req AppendFileR
 
 	return resp
 }
+
+// SendReplicateFileRPC sends REPLICATE_FILE request via TCP
+func (c *RPCClient) SendReplicateFileRPC(endpoint routing.Endpoint, req ReplicateFileReq) ReplicateFileResp {
+	// Calculate TCP port (UDP port + 1000)
+	tcpPort := int(endpoint.Port) + 1000
+
+	if c.logger != nil {
+		c.logger.Log("RPC_SEND_REPLICATE_TCP", fmt.Sprintf("Sending REPLICATE_FILE to %s:%d via TCP (base=%d bytes, appends=%d files)", 
+			endpoint.IP, tcpPort, len(req.BaseFile), len(req.AppendFiles)))
+	}
+
+	// Connect to the replica
+	addr := fmt.Sprintf("%s:%d", endpoint.IP, tcpPort)
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		if c.logger != nil {
+			c.logger.Log("RPC_CONNECT_ERROR", fmt.Sprintf("Failed to connect to %s: %v", addr, err))
+		}
+		return ReplicateFileResp{OK: false, Err: err.Error()}
+	}
+	defer conn.Close()
+
+	// Send request
+	encoder := json.NewEncoder(conn)
+	err = encoder.Encode(req)
+	if err != nil {
+		if c.logger != nil {
+			c.logger.Log("RPC_SEND_ERROR", fmt.Sprintf("Failed to send REPLICATE_FILE to %s: %v", addr, err))
+		}
+		return ReplicateFileResp{OK: false, Err: err.Error()}
+	}
+
+	// Read response
+	decoder := json.NewDecoder(conn)
+	var resp ReplicateFileResp
+	err = decoder.Decode(&resp)
+	if err != nil {
+		if c.logger != nil {
+			c.logger.Log("RPC_RECEIVE_ERROR", fmt.Sprintf("Failed to receive response from %s: %v", addr, err))
+		}
+		return ReplicateFileResp{OK: false, Err: err.Error()}
+	}
+
+	if c.logger != nil {
+		c.logger.Log("RPC_RECEIVED_RESPONSE", fmt.Sprintf("Received REPLICATE_FILE response from %s: OK=%t, Err=%s", 
+			addr, resp.OK, resp.Err))
+	}
+
+	return resp
+}

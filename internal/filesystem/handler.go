@@ -11,21 +11,23 @@ import (
 
 // FileSystemHandler handles all filesystem-related messages
 type FileSystemHandler struct {
-	createHandler *CreateHandler
-	getHandler    *GetHandler
-	appendHandler *AppendHandler
-	localStore    LocalStore
-	logger        *logger.Logger
+	createHandler   *CreateHandler
+	getHandler      *GetHandler
+	appendHandler   *AppendHandler
+	replicateHandler *ReplicateHandler
+	localStore      LocalStore
+	logger          *logger.Logger
 }
 
 // NewFileSystemHandler creates a new filesystem handler
-func NewFileSystemHandler(createHandler *CreateHandler, getHandler *GetHandler, appendHandler *AppendHandler, localStore LocalStore, logger *logger.Logger) *FileSystemHandler {
+func NewFileSystemHandler(createHandler *CreateHandler, getHandler *GetHandler, appendHandler *AppendHandler, replicateHandler *ReplicateHandler, localStore LocalStore, logger *logger.Logger) *FileSystemHandler {
 	return &FileSystemHandler{
-		createHandler: createHandler,
-		getHandler:    getHandler,
-		appendHandler: appendHandler,
-		localStore:    localStore,
-		logger:        logger,
+		createHandler:   createHandler,
+		getHandler:      getHandler,
+		appendHandler:   appendHandler,
+		replicateHandler: replicateHandler,
+		localStore:      localStore,
+		logger:          logger,
 	}
 }
 
@@ -187,7 +189,25 @@ func (h *FileSystemHandler) HandleTCPConnection(conn net.Conn) {
 		// Determine message type based on fields
 		var resp interface{}
 
-		if _, hasData := rawMessage["data"]; hasData {
+		if _, hasBaseFile := rawMessage["base_file"]; hasBaseFile {
+			if _, hasAppendFiles := rawMessage["append_files"]; hasAppendFiles {
+				if _, hasMeta := rawMessage["meta"]; hasMeta {
+					// REPLICATE_FILE request
+					var req ReplicateFileReq
+					jsonBytes, err := json.Marshal(rawMessage)
+					if err == nil {
+						err = json.Unmarshal(jsonBytes, &req)
+						if err == nil {
+							if h.logger != nil {
+								h.logger.Log("TCP_REPLICATE_REQUEST", fmt.Sprintf("Received REPLICATE_FILE request for %s (base=%d bytes, appends=%d files)", 
+									req.FileID, len(req.BaseFile), len(req.AppendFiles)))
+							}
+							resp = h.replicateHandler.HandleReplicateFile(req)
+						}
+					}
+				}
+			}
+		} else if _, hasData := rawMessage["data"]; hasData {
 			// Check if this is an APPEND_FILE request (has timestamp and append_filename)
 			if _, hasTimestamp := rawMessage["timestamp"]; hasTimestamp {
 				if _, hasAppendFilename := rawMessage["append_filename"]; hasAppendFilename {

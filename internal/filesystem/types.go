@@ -67,11 +67,11 @@ type GetFileResp struct {
 
 // APPEND operation messages
 type AppendFileReq struct {
-	FileID        string `json:"file_id"`
-	Data          []byte `json:"data"`
-	Timestamp     int64  `json:"timestamp"`
+	FileID         string `json:"file_id"`
+	Data           []byte `json:"data"`
+	Timestamp      int64  `json:"timestamp"`
 	AppendFilename string `json:"append_filename"`
-	ClientID      string `json:"client_id"`
+	ClientID       string `json:"client_id"`
 }
 
 type AppendFileResp struct {
@@ -87,4 +87,17 @@ type AppendEntry struct {
 	Offset     int64  `json:"offset"`
 	Length     int64  `json:"length"`
 	AppendFile string `json:"append_file"`
+}
+
+// REPLICATE operation messages
+type ReplicateFileReq struct {
+	FileID      string            `json:"file_id"`
+	BaseFile    []byte            `json:"base_file"`        // Original file content
+	AppendFiles map[string][]byte `json:"append_files"`     // append_filename -> content
+	Meta        FileMeta          `json:"meta"`             // Complete metadata
+}
+
+type ReplicateFileResp struct {
+	OK  bool   `json:"ok"`
+	Err string `json:"err,omitempty"`
 }

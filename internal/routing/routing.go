@@ -129,6 +129,7 @@ type RoutingManager struct {
 	quorum          Quorum
 	logger          *logger.Logger
 	selfNodeID      NodeID
+	subscribers     []chan membership.MembershipSnapshot // List of subscribers
 }
 
 // NewRoutingManager creates a new routing manager
@@ -147,11 +148,10 @@ func NewRoutingManager(logger *logger.Logger, selfNodeID NodeID) *RoutingManager
 // UpdateSnapshot updates the current ring snapshot
 func (rm *RoutingManager) UpdateSnapshot(snap membership.MembershipSnapshot) {
 	rm.mu.Lock()
-	defer rm.mu.Unlock()
-
 	oldMemberCount := len(rm.currentSnapshot.Members)
 	rm.currentSnapshot = snap
 	newMemberCount := len(snap.Members)
+	rm.mu.Unlock()
 
 	if rm.logger != nil {
 		rm.logger.Log("ROUTING_SNAPSHOT_UPDATED",
@@ -174,6 +174,24 @@ func (rm *RoutingManager) UpdateSnapshot(snap membership.MembershipSnapshot) {
 			fmt.Sprintf("Membership status: ALIVE=%d, SUSPECTED=%d, FAILED=%d",
 				aliveCount, suspectedCount, failedCount))
 	}
+
+	// Notify all subscribers (non-blocking)
+	rm.mu.RLock()
+	for i, subscriber := range rm.subscribers {
+		select {
+		case subscriber <- snap:
+			// Successfully sent
+			if rm.logger != nil {
+				rm.logger.Log("ROUTING_NOTIFY_SUBSCRIBER", fmt.Sprintf("Notified subscriber %d", i))
+			}
+		default:
+			// Subscriber is slow, skip (non-blocking)
+			if rm.logger != nil {
+				rm.logger.Log("ROUTING_SUBSCRIBER_SKIP", fmt.Sprintf("Skipped slow subscriber %d", i))
+			}
+		}
+	}
+	rm.mu.RUnlock()
 }
 
 // GetReplicas returns replicas for a file using current snapshot
@@ -299,6 +317,20 @@ func (rm *RoutingManager) SubscribeToMembershipChanges(gossipNode *membership.Go
 // GetQuorum returns the current quorum configuration
 func (rm *RoutingManager) GetQuorum() Quorum {
 	return rm.quorum
+}
+
+// SubscribeToChanges allows other services to subscribe to routing changes
+func (rm *RoutingManager) SubscribeToChanges() <-chan membership.MembershipSnapshot {
+	ch := make(chan membership.MembershipSnapshot, 5)
+	rm.mu.Lock()
+	rm.subscribers = append(rm.subscribers, ch)
+	rm.mu.Unlock()
+	
+	if rm.logger != nil {
+		rm.logger.Log("ROUTING_SUBSCRIBER_ADDED", fmt.Sprintf("Added subscriber, total subscribers: %d", len(rm.subscribers)))
+	}
+	
+	return ch
 }
 
 // IsRingEmpty checks if the ring is empty (no ALIVE nodes)

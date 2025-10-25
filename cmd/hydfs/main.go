@@ -104,15 +104,12 @@ func main() {
 	// Subscribe filesystem to membership changes
 	fileSystem.SubscribeToMembershipChanges(gossipNode)
 
-	// Start TCP server for file operations
-	if err := fileSystem.StartTCPServer(); err != nil {
-		fmt.Printf("Error: failed to start TCP server: %v\n", err)
+	// Start all filesystem services (including re-replication)
+	if err := fileSystem.Start(); err != nil {
+		fmt.Printf("Error: failed to start filesystem services: %v\n", err)
 		os.Exit(1)
 	}
-	defer fileSystem.StopTCPServer()
-
-	// Start TCP connection handler in background
-	go fileSystem.HandleTCPConnections()
+	defer fileSystem.Stop()
 
 	fmt.Println("HyDFS node initialized successfully!")
 	fmt.Println("Commands: join | list_mem | list_self | leave | quit | create <localfile> <remotefile> | get <remotefile> <localfile> | append <localfile> <remotefile>")

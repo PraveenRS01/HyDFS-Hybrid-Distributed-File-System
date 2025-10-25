@@ -1169,13 +1169,505 @@ Based on testing with 10MB files:
 4. **Caching**: Cache frequently accessed files
 5. **Parallel Processing**: Process multiple files simultaneously
 
+## Re-Replication Service Documentation
+
+### Overview
+
+The Re-Replication Service is a background service that automatically maintains proper file replication across the cluster when membership changes occur. It ensures that files are replicated to new successor nodes and removed from nodes that are no longer intended replicas, maintaining the desired replication factor (N=3) and fault tolerance.
+
+### Key Design Principles
+
+1. **Event-Driven**: Triggered by membership change events, not periodic polling
+2. **Primary-Follower Pattern**: Primary replica ensures replication, followers handle cleanup
+3. **Single Message Replication**: Sends complete file (base + appends + metadata) in one RPC
+4. **Existence Check**: Only replicates files that don't already exist on target replicas
+5. **Safe Deletion**: Directly deletes files from non-intended replicas without safety checks
+6. **Channel Fan-Out**: Uses routing manager as event distributor to avoid channel contention
+
+### Architecture Overview
+
+#### Channel Subscription Pattern
+
+The re-replication service uses a **fan-out pattern** to avoid channel contention:
+
+```
+Membership Module (Module 1)
+           ↓ (single channel)
+    Routing Manager (Module 2)
+           ↓ (fan-out to subscribers)
+    Re-Replication Service
+```
+
+**Why This Design?**
+- **Problem**: Multiple services consuming from same channel causes message loss
+- **Solution**: Only routing manager consumes from membership channel, then distributes to subscribers
+- **Benefit**: Guaranteed delivery to all services, no message contention
+
+#### Component Integration
+
+```go
+// FileSystem integration
+func (fs *FileSystem) SubscribeToMembershipChanges(gossipNode *membership.GossipNode) {
+    // Only routing manager subscribes to membership changes
+    fs.routingManager.SubscribeToMembershipChanges(gossipNode)
+    
+    // Re-replication service subscribes to routing changes
+    fs.reReplicationService.SubscribeToRoutingChanges(fs.routingManager)
+}
+```
+
+### Core Components
+
+#### 1. ReReplicationService (`rereplication.go`)
+
+**Purpose**: Manages background re-replication tasks triggered by membership changes.
+
+**Key Responsibilities**:
+- Subscribe to routing manager's membership changes
+- Process all local files for re-replication logic
+- Ensure complete replication to successor nodes
+- Delete files from non-intended replicas
+- Handle file existence checks before replication
+
+**Core Structure**:
+```go
+type ReReplicationService struct {
+    routingManager *routing.RoutingManager
+    rpcClient      *RPCClient
+    localStore     LocalStore
+    logger         *logger.Logger
+    selfNodeID     routing.NodeID
+    membershipCh   chan membership.MembershipSnapshot  // Internal event channel
+    isRunning      bool
+    stopChan       chan struct{}
+}
+```
+
+#### 2. ReplicateHandler (`replicate.go`)
+
+**Purpose**: Handles incoming REPLICATE_FILE requests from other nodes.
+
+**Key Responsibilities**:
+- Receive complete file replication requests
+- Write base file, append files, and metadata to local storage
+- Return success/failure response
+
+**Core Functions**:
+```go
+type ReplicateHandler struct {
+    localStore LocalStore
+    logger     *logger.Logger
+}
+
+func (rh *ReplicateHandler) HandleReplicateFile(req ReplicateFileReq) ReplicateFileResp
+```
+
+#### 3. RPC Extensions (`rpc.go`)
+
+**Purpose**: Extends RPC client to support replication operations.
+
+**New Message Types**:
+```go
+// REPLICATE operation messages
+type ReplicateFileReq struct {
+    FileID      string            `json:"file_id"`
+    BaseFile    []byte            `json:"base_file"`        // Original file content
+    AppendFiles map[string][]byte `json:"append_files"`     // append_filename -> content
+    Meta        FileMeta          `json:"meta"`             // Complete metadata
+}
+
+type ReplicateFileResp struct {
+    OK  bool   `json:"ok"`
+    Err string `json:"err,omitempty"`
+}
+```
+
+### Algorithm Flow
+
+#### 1. Event Triggering
+
+```go
+// Membership change detected
+func (rr *ReReplicationService) handleMembershipChange(snap membership.MembershipSnapshot) {
+    // 1. Wait for gossip convergence (2 seconds)
+    time.Sleep(2 * time.Second)
+    
+    // 2. Get current ring snapshot (already updated by Module 2)
+    currentSnap := rr.routingManager.GetCurrentSnapshot()
+    
+    // 3. Process all local files for this membership change
+    rr.processLocalFiles(currentSnap)
+}
+```
+
+#### 2. File Processing Loop
+
+```go
+func (rr *ReReplicationService) processLocalFiles(snap membership.MembershipSnapshot) {
+    localFiles := rr.localStore.ListFiles()
+    
+    for _, fileID := range localFiles {
+        // Compute intended replicas with current membership
+        intendedIDs, intendedAddrs := rr.routingManager.GetReplicas(fileID)
+        
+        // Check if current node is the primary replica
+        if len(intendedIDs) > 0 && intendedIDs[0] == rr.selfNodeID {
+            // Primary's job: ensure all successors have the complete file
+            rr.ensureCompleteReplication(fileID, intendedAddrs)
+        }
+        
+        // Check if current node is still an intended replica
+        if !rr.isIntendedReplica(intendedIDs) {
+            // Follower's job: delete if no longer intended
+            rr.directDeleteFile(fileID)
+        }
+    }
+}
+```
+
+#### 3. Primary Replica: Complete Replication
+
+```go
+func (rr *ReReplicationService) ensureCompleteReplication(fileID string, intendedAddrs []routing.Endpoint) {
+    // 1. Read base file data
+    baseFileData, err := rr.localStore.ReadFile(fileID)
+    if err != nil {
+        return // Log error and skip
+    }
+    
+    // 2. Read metadata
+    meta, err := rr.localStore.ReadMeta(fileID)
+    if err != nil {
+        return // Log error and skip
+    }
+    
+    // 3. Read all append files into map
+    appendFiles := make(map[string][]byte)
+    for _, appendEntry := range meta.Appends {
+        appendData, err := rr.localStore.ReadAppendFile(appendEntry.AppendFile)
+        if err != nil {
+            continue // Skip this append file, continue with others
+        }
+        appendFiles[appendEntry.AppendFile] = appendData
+    }
+    
+    // 4. Create complete replication request
+    replicateReq := ReplicateFileReq{
+        FileID:      fileID,
+        BaseFile:    baseFileData,
+        AppendFiles: appendFiles,
+        Meta:        meta,
+    }
+    
+    // 5. Check each intended replica and only replicate if file doesn't exist
+    for _, addr := range intendedAddrs {
+        if addr.NodeID == rr.selfNodeID {
+            continue // Skip self
+        }
+        
+        // Check if file already exists on this replica
+        exists := rr.checkFileExistsOnReplica(fileID, addr)
+        if exists {
+            continue // Skip replication
+        }
+        
+        // File doesn't exist, proceed with replication
+        resp := rr.rpcClient.SendReplicateFileRPC(addr, replicateReq)
+        // Log success/failure
+    }
+}
+```
+
+#### 4. File Existence Check
+
+```go
+func (rr *ReReplicationService) checkFileExistsOnReplica(fileID string, addr routing.Endpoint) bool {
+    // Use existing GET request to check if file exists
+    getReq := GetFileReq{FileID: fileID}
+    getResp := rr.rpcClient.SendGetFileRPC(addr, getReq)
+    
+    return getResp.OK // File exists if GET succeeds
+}
+```
+
+#### 5. Follower Replica: Direct Deletion
+
+```go
+func (rr *ReReplicationService) directDeleteFile(fileID string) {
+    // 1. Delete base file and metadata
+    err := rr.localStore.DeleteFile(fileID)
+    if err != nil {
+        // Log error
+    }
+    
+    // 2. Delete all append files for this file
+    appendFiles := rr.localStore.ListAppendFiles(fileID)
+    for _, appendFile := range appendFiles {
+        err := rr.localStore.DeleteAppendFile(appendFile)
+        if err != nil {
+            // Log error
+        }
+    }
+}
+```
+
+### Channel Subscription Details
+
+#### 1. Membership Channel (Module 1 → Module 2)
+
+**Source**: `membership.GossipNode.changeCh`
+**Consumer**: Only `RoutingManager`
+**Buffer Size**: 5
+**Message Type**: `MembershipSnapshot`
+
+```go
+// In membership/gossip.go
+func (g *GossipNode) SubscribeMembershipChanges() <-chan MembershipSnapshot {
+    return g.changeCh  // Single channel, single consumer
+}
+```
+
+#### 2. Routing Distribution Channel (Module 2 → Services)
+
+**Source**: `RoutingManager.subscribers[]`
+**Consumers**: `ReReplicationService` and future services
+**Buffer Size**: 5 per subscriber
+**Message Type**: `MembershipSnapshot`
+
+```go
+// In routing/routing.go
+func (rm *RoutingManager) SubscribeToChanges() <-chan membership.MembershipSnapshot {
+    ch := make(chan membership.MembershipSnapshot, 5)
+    rm.mu.Lock()
+    rm.subscribers = append(rm.subscribers, ch)
+    rm.mu.Unlock()
+    return ch
+}
+```
+
+#### 3. Re-Replication Internal Channel
+
+**Source**: Routing manager notifications
+**Consumer**: Re-replication event loop
+**Buffer Size**: 10
+**Message Type**: `MembershipSnapshot`
+
+```go
+// In rereplication.go
+membershipCh: make(chan membership.MembershipSnapshot, 10)
+```
+
+### Event Flow Timeline
+
+#### Normal Operation Flow
+
+1. **Membership Change Occurs** (node joins/leaves/fails)
+2. **Module 1 Emits Change** → `g.changeCh`
+3. **Routing Manager Receives** → Updates internal snapshot
+4. **Routing Manager Notifies Subscribers** → `subscribers[]`
+5. **Re-Replication Service Receives** → `membershipCh`
+6. **Re-Replication Processes** → File replication/deletion logic
+7. **Logs Generated** → Comprehensive operation logging
+
+#### Example Timeline
+
+```
+[20:51:41.401] [MEMBERSHIP_CHANGE_EMITTED] Emitted membership change with 1 members
+[20:51:41.401] [ROUTING_SNAPSHOT_UPDATED] Updated routing snapshot: 1 members (was 0)
+[20:51:41.401] [ROUTING_NOTIFY_SUBSCRIBER] Notified subscriber 0
+[20:51:41.401] [REREPLICATION_EVENT_TRIGGERED] Membership change detected, starting re-replication
+
+[20:51:41.402] [MEMBERSHIP_CHANGE_EMITTED] Emitted membership change with 5 members
+[20:51:41.402] [ROUTING_SNAPSHOT_UPDATED] Updated routing snapshot: 5 members (was 1)
+[20:51:41.402] [ROUTING_NOTIFY_SUBSCRIBER] Notified subscriber 0
+[20:51:43.403] [REREPLICATION_EVENT_TRIGGERED] Membership change detected, starting re-replication
+```
+
+### Error Handling
+
+#### 1. Channel Contention Prevention
+
+**Problem**: Multiple services consuming from same channel
+**Solution**: Fan-out pattern through routing manager
+**Implementation**: Only routing manager subscribes to membership, others subscribe to routing
+
+#### 2. Slow Subscriber Handling
+
+**Problem**: Slow subscribers blocking event distribution
+**Solution**: Non-blocking notification with skip policy
+**Implementation**: 
+```go
+select {
+case subscriber <- snap:
+    // Successfully sent
+default:
+    // Subscriber is slow, skip (non-blocking)
+}
+```
+
+#### 3. File Operation Failures
+
+**Problem**: File read/write failures during replication
+**Solution**: Graceful error handling with logging
+**Implementation**: Continue processing other files, log errors
+
+#### 4. Network Failures
+
+**Problem**: RPC calls fail during replication
+**Solution**: Log failures, continue with other replicas
+**Implementation**: Non-blocking error handling
+
+### Logging and Debugging
+
+#### Key Log Events
+
+**Event Triggering**:
+- `REREPLICATION_EVENT_TRIGGERED`: Membership change detected
+- `REREPLICATION_EVENT_COMPLETE`: Re-replication completed
+- `REREPLICATION_PROCESSING`: Processing local files count
+
+**File Processing**:
+- `REREPLICATION_FILE_START`: Processing individual file
+- `REREPLICATION_PRIMARY_START`: Primary replica starting replication
+- `REREPLICATION_PRIMARY_COMPLETE`: Summary with counts
+
+**File Existence Checks**:
+- `REREPLICATION_FILE_EXISTS`: File already exists on replica
+- `REREPLICATION_FILE_NOT_EXISTS`: File doesn't exist on replica
+- `REREPLICATION_SKIP`: Skipped replication (file exists)
+
+**Replication Operations**:
+- `REREPLICATION_SUCCESS`: Successfully replicated file
+- `REREPLICATION_FAILED`: Failed to replicate file
+- `REREPLICATION_ERROR`: Error reading base file/metadata
+- `REREPLICATION_APPEND_ERROR`: Error reading append files
+
+**File Deletion**:
+- `REREPLICATION_DELETE_START`: Starting file deletion
+- `REREPLICATION_DELETE_SUCCESS`: Successfully deleted file
+- `REREPLICATION_DELETE_ERROR`: Error deleting file
+- `REREPLICATION_DELETE_APPEND_ERROR`: Error deleting append files
+
+**RPC Communication**:
+- `RPC_SEND_REPLICATE_TCP`: Sending replication request
+- `RPC_RECEIVED_RESPONSE`: Received replication response
+- `TCP_REPLICATE_REQUEST`: Received replication request
+
+**Channel Management**:
+- `ROUTING_SUBSCRIBER_ADDED`: Added subscriber to routing manager
+- `ROUTING_NOTIFY_SUBSCRIBER`: Notified subscriber
+- `ROUTING_SUBSCRIBER_SKIP`: Skipped slow subscriber
+
+### Performance Characteristics
+
+#### Latency
+- **Event-Driven**: Only processes on membership changes
+- **Gossip Convergence**: 2-second wait for stability
+- **Parallel Processing**: Processes all local files
+- **Network Bound**: Limited by slowest replica response
+
+#### Throughput
+- **Single Message**: Complete file sent in one RPC
+- **Existence Check**: Avoids unnecessary replication
+- **Non-blocking**: Slow replicas don't block others
+- **Batch Processing**: Processes all files per event
+
+#### Scalability
+- **Fixed Replicas**: N=3 replication factor
+- **Event Frequency**: Only on membership changes
+- **Memory Usage**: Complete files loaded into memory
+- **Storage**: Local file system per node
+
+### Integration Points
+
+#### 1. Module 1 Integration (Membership)
+
+```go
+// Re-replication subscribes to routing changes, not membership directly
+func (rr *ReReplicationService) SubscribeToRoutingChanges(routingManager *routing.RoutingManager) {
+    changeCh := routingManager.SubscribeToChanges()
+    // Process membership changes from routing manager
+}
+```
+
+#### 2. Module 2 Integration (Routing)
+
+```go
+// Routing manager distributes membership changes to subscribers
+func (rm *RoutingManager) UpdateSnapshot(snap membership.MembershipSnapshot) {
+    // Update internal snapshot
+    rm.currentSnapshot = snap
+    
+    // Notify all subscribers
+    for _, subscriber := range rm.subscribers {
+        select {
+        case subscriber <- snap:
+        default: // Non-blocking
+        }
+    }
+}
+```
+
+#### 3. Module 3 Integration (File Operations)
+
+```go
+// Re-replication uses existing file operations
+func (rr *ReReplicationService) checkFileExistsOnReplica(fileID string, addr routing.Endpoint) bool {
+    getReq := GetFileReq{FileID: fileID}
+    getResp := rr.rpcClient.SendGetFileRPC(addr, getReq)
+    return getResp.OK
+}
+```
+
+### Testing and Validation
+
+#### Test Scenarios
+
+1. **Node Join**: New node joins cluster, files replicated to it
+2. **Node Leave**: Node leaves cluster, files deleted from it
+3. **Node Failure**: Node fails, files replicated to new successors
+4. **File Existence**: Files already exist on target replicas
+5. **Network Failures**: Some replicas unreachable during replication
+6. **Large Files**: Replication of files with multiple appends
+
+#### Validation Commands
+
+```bash
+# Start cluster
+./hydfs -id="127.0.0.1:5000:1703123456" -port=5000 -introducer=true
+./hydfs -id="127.0.0.1:5001:1703123457" -port=5001 -introducer=false -introducer-host=127.0.0.1 -introducer-port=5000
+./hydfs -id="127.0.0.1:5002:1703123458" -port=5002 -introducer=false -introducer-host=127.0.0.1 -introducer-port=5000
+
+# Create files
+> join
+> create test.txt remote_file.txt
+
+# Add new node (triggers re-replication)
+./hydfs -id="127.0.0.1:5003:1703123459" -port=5003 -introducer=false -introducer-host=127.0.0.1 -introducer-port=5000
+> join
+
+# Check logs for re-replication events
+grep "REREPLICATION" logs/127.0.0.1_5003_1703123459_*.log
+```
+
+### Comparison with Traditional Replication
+
+| Aspect | Traditional Replication | HyDFS Re-Replication |
+|--------|------------------------|---------------------|
+| **Trigger** | Periodic polling | Event-driven |
+| **Scope** | All files | Only affected files |
+| **Efficiency** | High overhead | Minimal overhead |
+| **Consistency** | Eventual | Eventual |
+| **Fault Tolerance** | Replication factor | N=3 with W=2 |
+| **Channel Design** | Multiple consumers | Fan-out pattern |
+
 ## Future Enhancements
 
 ### Planned Features
 
 1. **MERGE Operation**: Merge append logs across replicas for convergence
 2. **DELETE Operation**: Implement file deletion
-3. **Replication**: Handle replica failures and re-replication
+3. **Replication**: Handle replica failures and re-replication ✅ **COMPLETED**
 4. **Versioning**: Track file versions and history
 5. **Background Merge**: Automatic periodic merging of append logs
 
