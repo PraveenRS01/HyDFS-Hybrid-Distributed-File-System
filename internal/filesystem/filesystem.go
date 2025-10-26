@@ -15,11 +15,12 @@ type FileSystem struct {
 	createCoordinator    *CreateCoordinator
 	getCoordinator       *GetCoordinator
 	appendCoordinator    *AppendCoordinator
-	handler             *FileSystemHandler
-	localStore          LocalStore
-	routingManager      *routing.RoutingManager
-	tcpServer           *network.TCPServer
-	logger              *logger.Logger
+	mergeCoordinator     *MergeCoordinator
+	handler              *FileSystemHandler
+	localStore           LocalStore
+	routingManager       *routing.RoutingManager
+	tcpServer            *network.TCPServer
+	logger               *logger.Logger
 	reReplicationService *ReReplicationService
 }
 
@@ -50,15 +51,17 @@ func NewFileSystem(udpServer *network.UDPServer, nodeIDStr string, logger *logge
 	createCoordinator := NewCreateCoordinator(routingManager, rpcClient, logger)
 	getCoordinator := NewGetCoordinator(routingManager, rpcClient, localStore, logger)
 	appendCoordinator := NewAppendCoordinator(routingManager, rpcClient, logger)
+	mergeCoordinator := NewMergeCoordinator(routingManager, rpcClient, logger)
 
 	// Create handlers
 	createHandler := NewCreateHandler(localStore, logger)
 	getHandler := NewGetHandler(localStore, logger)
 	appendHandler := NewAppendHandler(localStore, logger)
 	replicateHandler := NewReplicateHandler(localStore, logger)
+	mergeHandler := NewMergeHandler(localStore, logger)
 
 	// Create unified handler
-	handler := NewFileSystemHandler(createHandler, getHandler, appendHandler, replicateHandler, localStore, logger)
+	handler := NewFileSystemHandler(createHandler, getHandler, appendHandler, replicateHandler, mergeHandler, localStore, logger)
 
 	// Create re-replication service
 	reReplicationService := NewReReplicationService(routingManager, rpcClient, localStore, logger, selfNodeID)
@@ -67,11 +70,12 @@ func NewFileSystem(udpServer *network.UDPServer, nodeIDStr string, logger *logge
 		createCoordinator:    createCoordinator,
 		getCoordinator:       getCoordinator,
 		appendCoordinator:    appendCoordinator,
-		handler:             handler,
-		localStore:          localStore,
-		routingManager:      routingManager,
-		tcpServer:           tcpServer,
-		logger:              logger,
+		mergeCoordinator:     mergeCoordinator,
+		handler:              handler,
+		localStore:           localStore,
+		routingManager:       routingManager,
+		tcpServer:            tcpServer,
+		logger:               logger,
 		reReplicationService: reReplicationService,
 	}
 }
@@ -80,7 +84,7 @@ func NewFileSystem(udpServer *network.UDPServer, nodeIDStr string, logger *logge
 func (fs *FileSystem) SubscribeToMembershipChanges(gossipNode *membership.GossipNode) {
 	// Module 2: Update routing on membership changes (only routing manager subscribes to membership)
 	fs.routingManager.SubscribeToMembershipChanges(gossipNode)
-	
+
 	// ReReplicationService: Subscribe to routing changes instead of membership directly
 	fs.reReplicationService.SubscribeToRoutingChanges(fs.routingManager)
 }
@@ -97,13 +101,13 @@ func (fs *FileSystem) Start() error {
 	if err != nil {
 		return err
 	}
-	
+
 	// Start re-replication service (event-driven)
 	fs.reReplicationService.Start()
-	
+
 	// Handle TCP connections
 	go fs.HandleTCPConnections()
-	
+
 	return nil
 }
 
@@ -116,7 +120,7 @@ func (fs *FileSystem) StopTCPServer() error {
 func (fs *FileSystem) Stop() error {
 	// Stop re-replication service
 	fs.reReplicationService.Stop()
-	
+
 	// Stop TCP server
 	return fs.StopTCPServer()
 }
@@ -150,6 +154,11 @@ func (fs *FileSystem) GetFile(filename string) ([]byte, error) {
 // AppendFile initiates APPEND operation
 func (fs *FileSystem) AppendFile(filename string, data []byte) error {
 	return fs.appendCoordinator.AppendFile(filename, data)
+}
+
+// MergeFile initiates MERGE operation
+func (fs *FileSystem) MergeFile(filename string) error {
+	return fs.mergeCoordinator.MergeFile(filename)
 }
 
 // HandleMessage processes incoming messages

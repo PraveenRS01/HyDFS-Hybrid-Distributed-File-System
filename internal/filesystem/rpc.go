@@ -99,6 +99,9 @@ func (c *RPCClient) SendReadFileRPC(endpoint routing.Endpoint, req ReadFileReq) 
 
 // SendReadMetaRPC sends READ_META request via TCP
 func (c *RPCClient) SendReadMetaRPC(endpoint routing.Endpoint, req ReadMetaReq) ReadMetaResp {
+	// Ensure MessageType is set
+	req.MessageType = "READ_META"
+
 	// Calculate TCP port (UDP port + 1000)
 	tcpPort := int(endpoint.Port) + 1000
 
@@ -299,7 +302,7 @@ func (c *RPCClient) SendReplicateFileRPC(endpoint routing.Endpoint, req Replicat
 	tcpPort := int(endpoint.Port) + 1000
 
 	if c.logger != nil {
-		c.logger.Log("RPC_SEND_REPLICATE_TCP", fmt.Sprintf("Sending REPLICATE_FILE to %s:%d via TCP (base=%d bytes, appends=%d files)", 
+		c.logger.Log("RPC_SEND_REPLICATE_TCP", fmt.Sprintf("Sending REPLICATE_FILE to %s:%d via TCP (base=%d bytes, appends=%d files)",
 			endpoint.IP, tcpPort, len(req.BaseFile), len(req.AppendFiles)))
 	}
 
@@ -336,7 +339,325 @@ func (c *RPCClient) SendReplicateFileRPC(endpoint routing.Endpoint, req Replicat
 	}
 
 	if c.logger != nil {
-		c.logger.Log("RPC_RECEIVED_RESPONSE", fmt.Sprintf("Received REPLICATE_FILE response from %s: OK=%t, Err=%s", 
+		c.logger.Log("RPC_RECEIVED_RESPONSE", fmt.Sprintf("Received REPLICATE_FILE response from %s: OK=%t, Err=%s",
+			addr, resp.OK, resp.Err))
+	}
+
+	return resp
+}
+
+// SendCheckAppendFileExistsRPC sends CHECK_APPEND_FILE_EXISTS request via TCP
+func (c *RPCClient) SendCheckAppendFileExistsRPC(endpoint routing.Endpoint, req CheckAppendFileExistsReq) CheckAppendFileExistsResp {
+	// Ensure MessageType is set
+	req.MessageType = "CHECK_APPEND_FILE_EXISTS"
+
+	// Calculate TCP port (UDP port + 1000)
+	tcpPort := int(endpoint.Port) + 1000
+
+	if c.logger != nil {
+		c.logger.Log("RPC_SEND_CHECK_APPEND_FILE_EXISTS_TCP", fmt.Sprintf("Sending CHECK_APPEND_FILE_EXISTS to %s:%d via TCP (file=%s)",
+			endpoint.IP, tcpPort, req.AppendFile))
+	}
+
+	// Connect to the replica
+	addr := fmt.Sprintf("%s:%d", endpoint.IP, tcpPort)
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		if c.logger != nil {
+			c.logger.Log("RPC_CONNECT_ERROR", fmt.Sprintf("Failed to connect to %s: %v", addr, err))
+		}
+		return CheckAppendFileExistsResp{OK: false, Err: err.Error()}
+	}
+	defer conn.Close()
+
+	// Send request
+	encoder := json.NewEncoder(conn)
+	err = encoder.Encode(req)
+	if err != nil {
+		if c.logger != nil {
+			c.logger.Log("RPC_SEND_ERROR", fmt.Sprintf("Failed to send CHECK_APPEND_FILE_EXISTS to %s: %v", addr, err))
+		}
+		return CheckAppendFileExistsResp{OK: false, Err: err.Error()}
+	}
+
+	// Read response
+	decoder := json.NewDecoder(conn)
+	var resp CheckAppendFileExistsResp
+	err = decoder.Decode(&resp)
+	if err != nil {
+		if c.logger != nil {
+			c.logger.Log("RPC_RECEIVE_ERROR", fmt.Sprintf("Failed to receive response from %s: %v", addr, err))
+		}
+		return CheckAppendFileExistsResp{OK: false, Err: err.Error()}
+	}
+
+	if c.logger != nil {
+		c.logger.Log("RPC_RECEIVED_RESPONSE", fmt.Sprintf("Received CHECK_APPEND_FILE_EXISTS response from %s: OK=%t, Exists=%t, Err=%s",
+			addr, resp.OK, resp.Exists, resp.Err))
+	}
+
+	return resp
+}
+
+// SendSendAppendFileToReplicaRPC sends SEND_APPEND_FILE_TO_REPLICA request via TCP
+func (c *RPCClient) SendSendAppendFileToReplicaRPC(endpoint routing.Endpoint, req SendAppendFileToReplicaReq) SendAppendFileToReplicaResp {
+	// Ensure MessageType is set
+	req.MessageType = "SEND_APPEND_FILE_TO_REPLICA"
+
+	// Calculate TCP port (UDP port + 1000)
+	tcpPort := int(endpoint.Port) + 1000
+
+	if c.logger != nil {
+		c.logger.Log("RPC_SEND_SEND_APPEND_FILE_TO_REPLICA_TCP", fmt.Sprintf("Sending SEND_APPEND_FILE_TO_REPLICA to %s:%d via TCP (file=%s, dest=%s:%d)",
+			endpoint.IP, tcpPort, req.AppendFile, req.DestIP, req.DestPort))
+	}
+
+	// Connect to the replica
+	addr := fmt.Sprintf("%s:%d", endpoint.IP, tcpPort)
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		if c.logger != nil {
+			c.logger.Log("RPC_CONNECT_ERROR", fmt.Sprintf("Failed to connect to %s: %v", addr, err))
+		}
+		return SendAppendFileToReplicaResp{OK: false, Err: err.Error()}
+	}
+	defer conn.Close()
+
+	// Send request
+	encoder := json.NewEncoder(conn)
+	err = encoder.Encode(req)
+	if err != nil {
+		if c.logger != nil {
+			c.logger.Log("RPC_SEND_ERROR", fmt.Sprintf("Failed to send SEND_APPEND_FILE_TO_REPLICA to %s: %v", addr, err))
+		}
+		return SendAppendFileToReplicaResp{OK: false, Err: err.Error()}
+	}
+
+	// Read response
+	decoder := json.NewDecoder(conn)
+	var resp SendAppendFileToReplicaResp
+	err = decoder.Decode(&resp)
+	if err != nil {
+		if c.logger != nil {
+			c.logger.Log("RPC_RECEIVE_ERROR", fmt.Sprintf("Failed to receive response from %s: %v", addr, err))
+		}
+		return SendAppendFileToReplicaResp{OK: false, Err: err.Error()}
+	}
+
+	if c.logger != nil {
+		c.logger.Log("RPC_RECEIVED_RESPONSE", fmt.Sprintf("Received SEND_APPEND_FILE_TO_REPLICA response from %s: OK=%t, Err=%s",
+			addr, resp.OK, resp.Err))
+	}
+
+	return resp
+}
+
+// SendTransferAppendFileRPC sends TRANSFER_APPEND_FILE request via TCP
+func (c *RPCClient) SendTransferAppendFileRPC(endpoint routing.Endpoint, req TransferAppendFileReq) TransferAppendFileResp {
+	// Ensure MessageType is set
+	req.MessageType = "TRANSFER_APPEND_FILE"
+
+	// Calculate TCP port (UDP port + 1000)
+	tcpPort := int(endpoint.Port) + 1000
+
+	if c.logger != nil {
+		c.logger.Log("RPC_SEND_TRANSFER_APPEND_FILE_TCP", fmt.Sprintf("Sending TRANSFER_APPEND_FILE to %s:%d via TCP (file=%s, %d bytes)",
+			endpoint.IP, tcpPort, req.AppendFile, len(req.AppendData)))
+	}
+
+	// Connect to the replica
+	addr := fmt.Sprintf("%s:%d", endpoint.IP, tcpPort)
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		if c.logger != nil {
+			c.logger.Log("RPC_CONNECT_ERROR", fmt.Sprintf("Failed to connect to %s: %v", addr, err))
+		}
+		return TransferAppendFileResp{OK: false, Err: err.Error()}
+	}
+	defer conn.Close()
+
+	// Send request
+	encoder := json.NewEncoder(conn)
+	err = encoder.Encode(req)
+	if err != nil {
+		if c.logger != nil {
+			c.logger.Log("RPC_SEND_ERROR", fmt.Sprintf("Failed to send TRANSFER_APPEND_FILE to %s: %v", addr, err))
+		}
+		return TransferAppendFileResp{OK: false, Err: err.Error()}
+	}
+
+	// Read response
+	decoder := json.NewDecoder(conn)
+	var resp TransferAppendFileResp
+	err = decoder.Decode(&resp)
+	if err != nil {
+		if c.logger != nil {
+			c.logger.Log("RPC_RECEIVE_ERROR", fmt.Sprintf("Failed to receive response from %s: %v", addr, err))
+		}
+		return TransferAppendFileResp{OK: false, Err: err.Error()}
+	}
+
+	if c.logger != nil {
+		c.logger.Log("RPC_RECEIVED_RESPONSE", fmt.Sprintf("Received TRANSFER_APPEND_FILE response from %s: OK=%t, Err=%s",
+			addr, resp.OK, resp.Err))
+	}
+
+	return resp
+}
+
+// SendMergeMetadataRPC sends MERGE_METADATA request via TCP
+func (c *RPCClient) SendMergeMetadataRPC(endpoint routing.Endpoint, req MergeMetadataReq) MergeMetadataResp {
+	// Ensure MessageType is set
+	req.MessageType = "MERGE_METADATA"
+
+	// Calculate TCP port (UDP port + 1000)
+	tcpPort := int(endpoint.Port) + 1000
+
+	if c.logger != nil {
+		c.logger.Log("RPC_SEND_MERGE_METADATA_TCP", fmt.Sprintf("Sending MERGE_METADATA to %s:%d via TCP (file=%s, appends=%d)",
+			endpoint.IP, tcpPort, req.FileID, len(req.Meta.Appends)))
+	}
+
+	// Connect to the replica
+	addr := fmt.Sprintf("%s:%d", endpoint.IP, tcpPort)
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		if c.logger != nil {
+			c.logger.Log("RPC_CONNECT_ERROR", fmt.Sprintf("Failed to connect to %s: %v", addr, err))
+		}
+		return MergeMetadataResp{OK: false, Err: err.Error()}
+	}
+	defer conn.Close()
+
+	// Send request
+	encoder := json.NewEncoder(conn)
+	err = encoder.Encode(req)
+	if err != nil {
+		if c.logger != nil {
+			c.logger.Log("RPC_SEND_ERROR", fmt.Sprintf("Failed to send MERGE_METADATA to %s: %v", addr, err))
+		}
+		return MergeMetadataResp{OK: false, Err: err.Error()}
+	}
+
+	// Read response
+	decoder := json.NewDecoder(conn)
+	var resp MergeMetadataResp
+	err = decoder.Decode(&resp)
+	if err != nil {
+		if c.logger != nil {
+			c.logger.Log("RPC_RECEIVE_ERROR", fmt.Sprintf("Failed to receive response from %s: %v", addr, err))
+		}
+		return MergeMetadataResp{OK: false, Err: err.Error()}
+	}
+
+	if c.logger != nil {
+		c.logger.Log("RPC_RECEIVED_RESPONSE", fmt.Sprintf("Received MERGE_METADATA response from %s: OK=%t, Err=%s",
+			addr, resp.OK, resp.Err))
+	}
+
+	return resp
+}
+
+// SendReconstructFileRPC sends RECONSTRUCT_FILE request via TCP
+func (c *RPCClient) SendReconstructFileRPC(endpoint routing.Endpoint, req ReconstructFileReq) ReconstructFileResp {
+	// Ensure MessageType is set
+	req.MessageType = "RECONSTRUCT_FILE"
+
+	// Calculate TCP port (UDP port + 1000)
+	tcpPort := int(endpoint.Port) + 1000
+
+	if c.logger != nil {
+		c.logger.Log("RPC_SEND_RECONSTRUCT_FILE_TCP", fmt.Sprintf("Sending RECONSTRUCT_FILE to %s:%d via TCP (file=%s)",
+			endpoint.IP, tcpPort, req.FileID))
+	}
+
+	// Connect to the replica
+	addr := fmt.Sprintf("%s:%d", endpoint.IP, tcpPort)
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		if c.logger != nil {
+			c.logger.Log("RPC_CONNECT_ERROR", fmt.Sprintf("Failed to connect to %s: %v", addr, err))
+		}
+		return ReconstructFileResp{OK: false, Err: err.Error()}
+	}
+	defer conn.Close()
+
+	// Send request
+	encoder := json.NewEncoder(conn)
+	err = encoder.Encode(req)
+	if err != nil {
+		if c.logger != nil {
+			c.logger.Log("RPC_SEND_ERROR", fmt.Sprintf("Failed to send RECONSTRUCT_FILE to %s: %v", addr, err))
+		}
+		return ReconstructFileResp{OK: false, Err: err.Error()}
+	}
+
+	// Read response
+	decoder := json.NewDecoder(conn)
+	var resp ReconstructFileResp
+	err = decoder.Decode(&resp)
+	if err != nil {
+		if c.logger != nil {
+			c.logger.Log("RPC_RECEIVE_ERROR", fmt.Sprintf("Failed to receive response from %s: %v", addr, err))
+		}
+		return ReconstructFileResp{OK: false, Err: err.Error()}
+	}
+
+	if c.logger != nil {
+		c.logger.Log("RPC_RECEIVED_RESPONSE", fmt.Sprintf("Received RECONSTRUCT_FILE response from %s: OK=%t, Err=%s",
+			addr, resp.OK, resp.Err))
+	}
+
+	return resp
+}
+
+// SendTransferAckRPC sends TRANSFER_ACK request via TCP
+func (c *RPCClient) SendTransferAckRPC(endpoint routing.Endpoint, req TransferAckReq) TransferAckResp {
+	// Ensure MessageType is set
+	req.MessageType = "TRANSFER_ACK"
+
+	// Calculate TCP port (UDP port + 1000)
+	tcpPort := int(endpoint.Port) + 1000
+
+	if c.logger != nil {
+		c.logger.Log("RPC_SEND_TRANSFER_ACK_TCP", fmt.Sprintf("Sending TRANSFER_ACK to %s:%d via TCP (file=%s, success=%t)",
+			endpoint.IP, tcpPort, req.AppendFile, req.Success))
+	}
+
+	// Connect to the replica
+	addr := fmt.Sprintf("%s:%d", endpoint.IP, tcpPort)
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		if c.logger != nil {
+			c.logger.Log("RPC_CONNECT_ERROR", fmt.Sprintf("Failed to connect to %s: %v", addr, err))
+		}
+		return TransferAckResp{OK: false, Err: err.Error()}
+	}
+	defer conn.Close()
+
+	// Send request
+	encoder := json.NewEncoder(conn)
+	err = encoder.Encode(req)
+	if err != nil {
+		if c.logger != nil {
+			c.logger.Log("RPC_SEND_ERROR", fmt.Sprintf("Failed to send TRANSFER_ACK to %s: %v", addr, err))
+		}
+		return TransferAckResp{OK: false, Err: err.Error()}
+	}
+
+	// Read response
+	decoder := json.NewDecoder(conn)
+	var resp TransferAckResp
+	err = decoder.Decode(&resp)
+	if err != nil {
+		if c.logger != nil {
+			c.logger.Log("RPC_RECEIVE_ERROR", fmt.Sprintf("Failed to receive response from %s: %v", addr, err))
+		}
+		return TransferAckResp{OK: false, Err: err.Error()}
+	}
+
+	if c.logger != nil {
+		c.logger.Log("RPC_RECEIVED_RESPONSE", fmt.Sprintf("Received TRANSFER_ACK response from %s: OK=%t, Err=%s",
 			addr, resp.OK, resp.Err))
 	}
 

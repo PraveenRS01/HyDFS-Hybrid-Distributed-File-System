@@ -11,23 +11,25 @@ import (
 
 // FileSystemHandler handles all filesystem-related messages
 type FileSystemHandler struct {
-	createHandler   *CreateHandler
-	getHandler      *GetHandler
-	appendHandler   *AppendHandler
+	createHandler    *CreateHandler
+	getHandler       *GetHandler
+	appendHandler    *AppendHandler
 	replicateHandler *ReplicateHandler
-	localStore      LocalStore
-	logger          *logger.Logger
+	mergeHandler     *MergeHandler
+	localStore       LocalStore
+	logger           *logger.Logger
 }
 
 // NewFileSystemHandler creates a new filesystem handler
-func NewFileSystemHandler(createHandler *CreateHandler, getHandler *GetHandler, appendHandler *AppendHandler, replicateHandler *ReplicateHandler, localStore LocalStore, logger *logger.Logger) *FileSystemHandler {
+func NewFileSystemHandler(createHandler *CreateHandler, getHandler *GetHandler, appendHandler *AppendHandler, replicateHandler *ReplicateHandler, mergeHandler *MergeHandler, localStore LocalStore, logger *logger.Logger) *FileSystemHandler {
 	return &FileSystemHandler{
-		createHandler:   createHandler,
-		getHandler:      getHandler,
-		appendHandler:   appendHandler,
+		createHandler:    createHandler,
+		getHandler:       getHandler,
+		appendHandler:    appendHandler,
 		replicateHandler: replicateHandler,
-		localStore:      localStore,
-		logger:          logger,
+		mergeHandler:     mergeHandler,
+		localStore:       localStore,
+		logger:           logger,
 	}
 }
 
@@ -189,7 +191,111 @@ func (h *FileSystemHandler) HandleTCPConnection(conn net.Conn) {
 		// Determine message type based on fields
 		var resp interface{}
 
-		if _, hasBaseFile := rawMessage["base_file"]; hasBaseFile {
+		// DEBUG: Log all incoming message fields
+		if h.logger != nil {
+			h.logger.Log("TCP_DEBUG_MESSAGE", fmt.Sprintf("Received message with fields: %v", rawMessage))
+		}
+
+		// First check for message_type field (most specific)
+		if messageType, hasMessageType := rawMessage["message_type"]; hasMessageType {
+			if h.logger != nil {
+				h.logger.Log("TCP_DEBUG_MESSAGE_TYPE", fmt.Sprintf("Message has message_type: %s", messageType.(string)))
+			}
+			switch messageType.(string) {
+			case "READ_META":
+				// READ_META request
+				var req ReadMetaReq
+				jsonBytes, err := json.Marshal(rawMessage)
+				if err == nil {
+					err = json.Unmarshal(jsonBytes, &req)
+					if err == nil {
+						if h.logger != nil {
+							h.logger.Log("TCP_READ_META_REQUEST", fmt.Sprintf("Received READ_META request for %s", req.FileID))
+						}
+						resp = h.getHandler.HandleReadMeta(req)
+					}
+				}
+			case "MERGE_METADATA":
+				// MERGE_METADATA request
+				var req MergeMetadataReq
+				jsonBytes, err := json.Marshal(rawMessage)
+				if err == nil {
+					err = json.Unmarshal(jsonBytes, &req)
+					if err == nil {
+						if h.logger != nil {
+							h.logger.Log("TCP_MERGE_METADATA_REQUEST", fmt.Sprintf("Received MERGE_METADATA request for file %s (%d appends)", req.FileID, len(req.Meta.Appends)))
+						}
+						resp = h.mergeHandler.HandleMergeMetadata(req)
+					}
+				}
+			case "RECONSTRUCT_FILE":
+				// RECONSTRUCT_FILE request
+				var req ReconstructFileReq
+				jsonBytes, err := json.Marshal(rawMessage)
+				if err == nil {
+					err = json.Unmarshal(jsonBytes, &req)
+					if err == nil {
+						if h.logger != nil {
+							h.logger.Log("TCP_RECONSTRUCT_FILE_REQUEST", fmt.Sprintf("Received RECONSTRUCT_FILE request for file %s", req.FileID))
+						}
+						resp = h.mergeHandler.HandleReconstructFile(req)
+					}
+				}
+			case "RECEIVE_APPEND_FILE":
+				// RECEIVE_APPEND_FILE request
+				if h.logger != nil {
+					h.logger.Log("TCP_DEBUG_RECEIVE_APPEND_FILE", fmt.Sprintf("Processing RECEIVE_APPEND_FILE case"))
+				}
+				var req ReceiveAppendFileReq
+				jsonBytes, err := json.Marshal(rawMessage)
+				if err == nil {
+					err = json.Unmarshal(jsonBytes, &req)
+					if err == nil {
+						if h.logger != nil {
+							h.logger.Log("TCP_RECEIVE_APPEND_FILE_REQUEST", fmt.Sprintf("Received RECEIVE_APPEND_FILE request for %s (%d bytes)", req.AppendFile, len(req.Data)))
+						}
+						resp = h.handleReceiveAppendFile(req)
+					} else {
+						if h.logger != nil {
+							h.logger.Log("TCP_DEBUG_RECEIVE_APPEND_FILE_ERROR", fmt.Sprintf("Failed to unmarshal RECEIVE_APPEND_FILE request: %v", err))
+						}
+					}
+				} else {
+					if h.logger != nil {
+						h.logger.Log("TCP_DEBUG_RECEIVE_APPEND_FILE_ERROR", fmt.Sprintf("Failed to marshal RECEIVE_APPEND_FILE request: %v", err))
+					}
+				}
+			case "SEND_APPEND_FILE_TO_REPLICA":
+				// SEND_APPEND_FILE_TO_REPLICA request
+				var req SendAppendFileToReplicaReq
+				jsonBytes, err := json.Marshal(rawMessage)
+				if err == nil {
+					err = json.Unmarshal(jsonBytes, &req)
+					if err == nil {
+						if h.logger != nil {
+							h.logger.Log("TCP_SEND_APPEND_FILE_TO_REPLICA_REQUEST", fmt.Sprintf("Received SEND_APPEND_FILE_TO_REPLICA request for file %s to %s:%d", req.AppendFile, req.DestIP, req.DestPort))
+						}
+						resp = h.mergeHandler.HandleSendAppendFileToReplica(req)
+					}
+				}
+			case "CHECK_APPEND_FILE_EXISTS":
+				// CHECK_APPEND_FILE_EXISTS request
+				var req CheckAppendFileExistsReq
+				jsonBytes, err := json.Marshal(rawMessage)
+				if err == nil {
+					err = json.Unmarshal(jsonBytes, &req)
+					if err == nil {
+						if h.logger != nil {
+							h.logger.Log("TCP_CHECK_APPEND_FILE_EXISTS_REQUEST", fmt.Sprintf("Received CHECK_APPEND_FILE_EXISTS request for file %s", req.AppendFile))
+						}
+						resp = h.mergeHandler.HandleCheckAppendFileExists(req)
+					}
+				}
+			}
+		} else if _, hasBaseFile := rawMessage["base_file"]; hasBaseFile {
+			if h.logger != nil {
+				h.logger.Log("TCP_DEBUG_ROUTING", fmt.Sprintf("Message routed to base_file handler (no message_type)"))
+			}
 			if _, hasAppendFiles := rawMessage["append_files"]; hasAppendFiles {
 				if _, hasMeta := rawMessage["meta"]; hasMeta {
 					// REPLICATE_FILE request
@@ -199,7 +305,7 @@ func (h *FileSystemHandler) HandleTCPConnection(conn net.Conn) {
 						err = json.Unmarshal(jsonBytes, &req)
 						if err == nil {
 							if h.logger != nil {
-								h.logger.Log("TCP_REPLICATE_REQUEST", fmt.Sprintf("Received REPLICATE_FILE request for %s (base=%d bytes, appends=%d files)", 
+								h.logger.Log("TCP_REPLICATE_REQUEST", fmt.Sprintf("Received REPLICATE_FILE request for %s (base=%d bytes, appends=%d files)",
 									req.FileID, len(req.BaseFile), len(req.AppendFiles)))
 							}
 							resp = h.replicateHandler.HandleReplicateFile(req)
@@ -208,6 +314,9 @@ func (h *FileSystemHandler) HandleTCPConnection(conn net.Conn) {
 				}
 			}
 		} else if _, hasData := rawMessage["data"]; hasData {
+			if h.logger != nil {
+				h.logger.Log("TCP_DEBUG_ROUTING", fmt.Sprintf("Message routed to data handler (no message_type)"))
+			}
 			// Check if this is an APPEND_FILE request (has timestamp and append_filename)
 			if _, hasTimestamp := rawMessage["timestamp"]; hasTimestamp {
 				if _, hasAppendFilename := rawMessage["append_filename"]; hasAppendFilename {
@@ -225,6 +334,9 @@ func (h *FileSystemHandler) HandleTCPConnection(conn net.Conn) {
 					}
 				} else {
 					// CREATE_FILE request
+					if h.logger != nil {
+						h.logger.Log("TCP_DEBUG_ROUTING", fmt.Sprintf("Message routed to CREATE_FILE handler (has data but no timestamp/append_filename)"))
+					}
 					var req CreateFileReq
 					jsonBytes, err := json.Marshal(rawMessage)
 					if err == nil {
@@ -251,19 +363,120 @@ func (h *FileSystemHandler) HandleTCPConnection(conn net.Conn) {
 					}
 				}
 			}
-		} else if _, hasFileID := rawMessage["file_id"]; hasFileID {
-			// Determine request type based on message structure
-			if _, hasMeta := rawMessage["meta"]; hasMeta {
-				// WRITE_META request
-				var req WriteMetaReq
+		} else if _, hasAppendFile := rawMessage["append_file"]; hasAppendFile {
+			// New branch for merge operations
+			if _, hasAppendData := rawMessage["append_data"]; hasAppendData {
+				// TRANSFER_APPEND_FILE request
+				var req TransferAppendFileReq
 				jsonBytes, err := json.Marshal(rawMessage)
 				if err == nil {
 					err = json.Unmarshal(jsonBytes, &req)
 					if err == nil {
 						if h.logger != nil {
-							h.logger.Log("TCP_WRITE_META_REQUEST", fmt.Sprintf("Received WRITE_META request for %s", req.FileID))
+							h.logger.Log("TCP_TRANSFER_APPEND_FILE_REQUEST", fmt.Sprintf("Received TRANSFER_APPEND_FILE request for %s (%d bytes)", req.AppendFile, len(req.AppendData)))
 						}
-						resp = h.handleWriteMetaTCP(req)
+						resp = h.mergeHandler.HandleTransferAppendFile(req)
+					}
+				}
+			} else if _, hasDestIP := rawMessage["dest_ip"]; hasDestIP {
+				// SEND_APPEND_FILE_TO_REPLICA request
+				var req SendAppendFileToReplicaReq
+				jsonBytes, err := json.Marshal(rawMessage)
+				if err == nil {
+					err = json.Unmarshal(jsonBytes, &req)
+					if err == nil {
+						if h.logger != nil {
+							h.logger.Log("TCP_SEND_APPEND_FILE_TO_REPLICA_REQUEST", fmt.Sprintf("Received SEND_APPEND_FILE_TO_REPLICA request for %s to %s:%d", req.AppendFile, req.DestIP, req.DestPort))
+						}
+						resp = h.mergeHandler.HandleSendAppendFileToReplica(req)
+					}
+				}
+			} else if _, hasSuccess := rawMessage["success"]; hasSuccess {
+				// TRANSFER_ACK request
+				var req TransferAckReq
+				jsonBytes, err := json.Marshal(rawMessage)
+				if err == nil {
+					err = json.Unmarshal(jsonBytes, &req)
+					if err == nil {
+						if h.logger != nil {
+							h.logger.Log("TCP_TRANSFER_ACK_REQUEST", fmt.Sprintf("Received TRANSFER_ACK request for %s (success=%t)", req.AppendFile, req.Success))
+						}
+						resp = h.mergeHandler.HandleTransferAck(req)
+					}
+				}
+			} else {
+				// CHECK_APPEND_FILE_EXISTS request
+				var req CheckAppendFileExistsReq
+				jsonBytes, err := json.Marshal(rawMessage)
+				if err == nil {
+					err = json.Unmarshal(jsonBytes, &req)
+					if err == nil {
+						if h.logger != nil {
+							h.logger.Log("TCP_CHECK_APPEND_FILE_EXISTS_REQUEST", fmt.Sprintf("Received CHECK_APPEND_FILE_EXISTS request for %s", req.AppendFile))
+						}
+						resp = h.mergeHandler.HandleCheckAppendFileExists(req)
+					}
+				}
+			}
+		} else if _, hasFileID := rawMessage["file_id"]; hasFileID {
+			// Determine request type based on message structure
+			messageType, hasMessageType := rawMessage["message_type"]
+
+			if hasMessageType && messageType.(string) == "READ_META" {
+				// READ_META request
+				var req ReadMetaReq
+				jsonBytes, err := json.Marshal(rawMessage)
+				if err == nil {
+					err = json.Unmarshal(jsonBytes, &req)
+					if err == nil {
+						if h.logger != nil {
+							h.logger.Log("TCP_READ_META_REQUEST", fmt.Sprintf("Received READ_META request for %s", req.FileID))
+						}
+						resp = h.getHandler.HandleReadMeta(req)
+					}
+				}
+			} else if _, hasMeta := rawMessage["meta"]; hasMeta {
+				// Check message type to distinguish WRITE_META from MERGE_METADATA
+				messageType, hasMessageType := rawMessage["message_type"]
+
+				if hasMessageType && messageType.(string) == "MERGE_METADATA" {
+					// MERGE_METADATA request
+					var req MergeMetadataReq
+					jsonBytes, err := json.Marshal(rawMessage)
+					if err == nil {
+						err = json.Unmarshal(jsonBytes, &req)
+						if err == nil {
+							if h.logger != nil {
+								h.logger.Log("TCP_MERGE_METADATA_REQUEST", fmt.Sprintf("Received MERGE_METADATA request for %s (%d appends)", req.FileID, len(req.Meta.Appends)))
+							}
+							resp = h.mergeHandler.HandleMergeMetadata(req)
+						}
+					}
+				} else if hasMessageType && messageType.(string) == "RECONSTRUCT_FILE" {
+					// RECONSTRUCT_FILE request
+					var req ReconstructFileReq
+					jsonBytes, err := json.Marshal(rawMessage)
+					if err == nil {
+						err = json.Unmarshal(jsonBytes, &req)
+						if err == nil {
+							if h.logger != nil {
+								h.logger.Log("TCP_RECONSTRUCT_FILE_REQUEST", fmt.Sprintf("Received RECONSTRUCT_FILE request for %s", req.FileID))
+							}
+							resp = h.mergeHandler.HandleReconstructFile(req)
+						}
+					}
+				} else {
+					// WRITE_META request
+					var req WriteMetaReq
+					jsonBytes, err := json.Marshal(rawMessage)
+					if err == nil {
+						err = json.Unmarshal(jsonBytes, &req)
+						if err == nil {
+							if h.logger != nil {
+								h.logger.Log("TCP_WRITE_META_REQUEST", fmt.Sprintf("Received WRITE_META request for %s", req.FileID))
+							}
+							resp = h.handleWriteMetaTCP(req)
+						}
 					}
 				}
 			} else if len(rawMessage) == 1 && rawMessage["file_id"] != nil {
@@ -340,4 +553,27 @@ func (h *FileSystemHandler) handleWriteMetaTCP(req WriteMetaReq) WriteMetaResp {
 	}
 
 	return WriteMetaResp{OK: true}
+}
+
+// handleReceiveAppendFile processes RECEIVE_APPEND_FILE requests
+func (h *FileSystemHandler) handleReceiveAppendFile(req ReceiveAppendFileReq) ReceiveAppendFileResp {
+	// Write the append file to local storage
+	err := h.localStore.WriteAppendFile(req.AppendFile, req.Data)
+	if err != nil {
+		if h.logger != nil {
+			h.logger.Log("RECEIVE_APPEND_FILE_ERROR", fmt.Sprintf("Failed to write append file %s: %v", req.AppendFile, err))
+		}
+		return ReceiveAppendFileResp{
+			OK:  false,
+			Err: err.Error(),
+		}
+	}
+
+	if h.logger != nil {
+		h.logger.Log("RECEIVE_APPEND_FILE_SUCCESS", fmt.Sprintf("Successfully received append file %s (%d bytes)", req.AppendFile, len(req.Data)))
+	}
+
+	return ReceiveAppendFileResp{
+		OK: true,
+	}
 }

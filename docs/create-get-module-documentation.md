@@ -1661,6 +1661,501 @@ grep "REREPLICATION" logs/127.0.0.1_5003_1703123459_*.log
 | **Fault Tolerance** | Replication factor | N=3 with W=2 |
 | **Channel Design** | Multiple consumers | Fan-out pattern |
 
+## MERGE Operation Documentation
+
+### Overview
+
+The MERGE operation is a critical consistency operation that synchronizes append files and metadata across all replicas, ensuring eventual consistency even after partial failures, network partitions, or manual append deletions. The merge algorithm implements a sophisticated multi-phase approach that collects, reconciles, and distributes complete file state across the cluster.
+
+### Key Design Principles
+
+1. **Complete State Collection**: Gathers metadata from ALL replicas (not just quorum)
+2. **Union and Sort**: Creates a canonical append list by unioning all metadata and sorting by timestamp
+3. **Missing File Detection**: Identifies which append files exist on which replicas
+4. **Selective Transfer**: Transfers only missing append files to replicas that need them
+5. **Reconstruction**: Ensures all replicas reconstruct complete files locally
+6. **Clean Metadata**: Finalizes with consistent metadata across all replicas
+7. **No Quorum Required**: Works with any number of available replicas
+
+### Architecture Overview
+
+#### MERGE Operation Flow
+
+1. **Metadata Collection**: Collect metadata from ALL N replicas
+2. **Union and Sort**: Create canonical append list by unioning and sorting by timestamp
+3. **Metadata Distribution**: Distribute merged metadata to all replicas
+4. **Inventory Collection**: Check which append files exist on which replicas
+5. **Missing File Detection**: Identify which replicas need which append files
+6. **File Transfer**: Transfer missing append files from sources to destinations
+7. **File Reconstruction**: Request all replicas to reconstruct complete files
+8. **Clean Metadata Distribution**: Distribute final clean metadata to all replicas
+
+### Core Components
+
+#### 1. MergeCoordinator (`merge.go`)
+
+**Purpose**: Orchestrates the entire merge operation from start to finish.
+
+**Key Responsibilities**:
+- Collect metadata from all replicas
+- Union and sort append entries by timestamp
+- Distribute merged metadata to all replicas
+- Identify missing append files
+- Coordinate file transfers between replicas
+- Request file reconstruction
+- Distribute final clean metadata
+
+**Core Functions**:
+```go
+type MergeCoordinator struct {
+    routingManager *routing.RoutingManager
+    rpcClient      *RPCClient
+    logger         *logger.Logger
+}
+
+func (mc *MergeCoordinator) MergeFile(filename string) error
+```
+
+**Algorithm**:
+1. Get replica locations using consistent hashing
+2. Collect metadata from ALL N replicas
+3. Union and sort appends by timestamp across all metadata
+4. Create merged metadata with sorted append list
+5. Distribute merged metadata to ALL replicas
+6. Collect append file inventory from all replicas
+7. Identify missing files per replica
+8. Transfer missing files from sources to destinations
+9. Wait for reconstruction on ALL replicas
+10. Distribute clean metadata to all replicas
+
+#### 2. MergeHandler (`merge.go`)
+
+**Purpose**: Handles incoming merge-related requests at the replica level.
+
+**Key Responsibilities**:
+- Handle CHECK_APPEND_FILE_EXISTS requests
+- Handle SEND_APPEND_FILE_TO_REPLICA requests (proxy transfers)
+- Handle TRANSFER_APPEND_FILE requests (direct transfers)
+- Handle MERGE_METADATA requests (update local metadata)
+- Handle RECONSTRUCT_FILE requests (reconstruct complete files)
+
+**Core Functions**:
+```go
+type MergeHandler struct {
+    localStore LocalStore
+    logger     *logger.Logger
+}
+
+func (mh *MergeHandler) HandleCheckAppendFileExists(req CheckAppendFileExistsReq) CheckAppendFileExistsResp
+func (mh *MergeHandler) HandleSendAppendFileToReplica(req SendAppendFileToReplicaReq) SendAppendFileToReplicaResp
+func (mh *MergeHandler) HandleReconstructFile(req ReconstructFileReq) ReconstructFileResp
+func (mh *MergeHandler) HandleMergeMetadata(req MergeMetadataReq) MergeMetadataResp
+```
+
+### Detailed Algorithm Flow
+
+#### Phase 1: Metadata Collection (Lines 38-53)
+
+```go
+metas, err := mc.collectMetadataFromAllReplicas(filename)
+```
+
+- Sends `READ_META` requests to all N replicas
+- Collects all metadata responses (not just quorum)
+- Each metadata contains: FileID, Length, Appends[], LastUpdateTS
+- Appends array contains append entries from local replica
+
+#### Phase 2: Union and Sort (Lines 56-60)
+
+```go
+sortedAppends := mc.unionAndSortAppendsByTimestamp(metas)
+```
+
+- Unions all append entries from all replicas by AppendID
+- Removes duplicates (same AppendID from multiple replicas)
+- Sorts by timestamp to create canonical order
+- Result: One canonical list of all appends
+
+**Example**:
+```
+Replica 1 metadata: [A_100, B_200]
+Replica 2 metadata: [A_100, C_300]
+Replica 3 metadata: [B_200, C_300]
+Union result: [A_100, B_200, C_300] (sorted by timestamp)
+```
+
+#### Phase 3: Create Merged Metadata (Lines 63-64)
+
+```go
+mergedMeta := mc.createMergedMetadata(filename, sortedAppends)
+```
+
+- Creates new metadata with sorted append list
+- Calculates total file length from all appends
+- Sets LastUpdateTS to current time
+
+#### Phase 4: Distribute Merged Metadata (Lines 68-69)
+
+```go
+err = mc.distributeMergedMetadata(mergedMeta, replicaAddrs)
+```
+
+- Sends merged metadata to ALL replicas
+- Each replica updates its local metadata
+- All replicas now have the same append list
+- This is the "target state" that all replicas should converge to
+
+#### Phase 5: Collect Append File Inventory (Lines 78-84)
+
+```go
+inventory, err := mc.collectAppendFileInventory(filename, sortedAppends)
+```
+
+- Checks which physical append files exist on which replicas
+- Creates map: `replicaID -> appendFile -> exists (bool)`
+- Example: `{"127.0.0.1:5000": {"file_client1.data": false}, "127.0.0.1:5002": {"file_client1.data": true}}`
+
+#### Phase 6: Identify Missing Files (Line 86)
+
+```go
+missingFiles := mc.identifyMissingFiles(inventory)
+```
+
+- Finds which files are missing on which replicas
+- Creates map: `replicaID -> [list of missing files]`
+- Example: `{"127.0.0.1:5000": ["file_client1.data"], "127.0.0.1:5001": ["file_client1.data"]}`
+
+#### Phase 7: Transfer Missing Files (Lines 122-129)
+
+```go
+err = mc.transferMissingFilesWithACK(missingFiles, inventory, replicaAddrs)
+```
+
+- Uses inventory to find which replicas have each file (sources)
+- Transfers each missing file to every replica that needs it
+- No early skipping - transfers to ALL destinations
+- Transfers happen directly between replicas (peer-to-peer)
+
+**Transfer Flow**:
+1. Find source replica(s) that have the file (from inventory)
+2. For each destination replica that needs it:
+   - Send `SEND_APPEND_FILE_TO_REPLICA` request to source
+   - Source reads append file from local storage
+   - Source sends `RECEIVE_APPEND_FILE` message directly to destination
+   - Destination writes append file to local storage
+   - Destination sends acknowledgment back to source
+   - Source forwards acknowledgment to coordinator
+
+#### Phase 8: Wait for Reconstruction (Lines 137-143)
+
+```go
+err = mc.waitForReconstructionCompletion(filename, replicaAddrs)
+```
+
+- Sends `RECONSTRUCT_FILE` request to ALL replicas
+- Each replica:
+  1. Reads local metadata
+  2. Reconstructs complete file from base + append files
+  3. Deletes individual append files (cleanup)
+  4. Returns success/failure
+- Coordinator waits for all N replicas to complete
+- If any replica fails, merge fails
+
+#### Phase 9: Distribute Clean Metadata (Lines 146-152)
+
+```go
+err = mc.distributeCleanMetadata(filename, replicaAddrs)
+```
+
+- Sends final clean metadata to all replicas
+- All append files have been merged into base file
+- Appends array should be empty in clean metadata
+- This represents the final converged state
+
+### File Transfer Algorithm
+
+#### Key Innovation: Inventory-Based Source Selection
+
+The merge algorithm uses an **inventory-based approach** to efficiently find sources and transfer files to every destination that needs them.
+
+```go
+func (mc *MergeCoordinator) transferMissingFilesWithACK(
+    missingFiles map[string][]string, 
+    inventory map[string]map[string]bool, 
+    replicaAddrs []routing.Endpoint) error {
+    
+    // Step 1: Build fileSources map from inventory
+    fileSources := make(map[string][]string)
+    for replicaID, files := range inventory {
+        for appendFile, exists := range files {
+            if exists {
+                fileSources[appendFile] = append(fileSources[appendFile], replicaID)
+            }
+        }
+    }
+    
+    // Step 2: For each destination replica that needs files
+    for destReplicaID, missingList := range missingFiles {
+        for _, missingFile := range missingList {
+            // Step 3: Find sources from inventory
+            sources := fileSources[missingFile]
+            if len(sources) == 0 {
+                continue // No source has this file
+            }
+            
+            // Step 4: Pick first available source
+            sourceReplicaID := sources[0]
+            
+            // Step 5: Transfer from source to destination
+            sourceEndpoint := mc.findReplicaByID(sourceReplicaID, replicaAddrs)
+            destEndpoint := mc.findReplicaByID(destReplicaID, replicaAddrs)
+            
+            // Transfer via SEND_APPEND_FILE_TO_REPLICA RPC
+            // This triggers direct peer-to-peer transfer
+        }
+    }
+}
+```
+
+#### Critical Fix: Per-Destination Transfer
+
+**Previous Bug**: Used global `transferredFiles` map that marked a file as "transferred globally" after first transfer, preventing transfer to other destinations.
+
+**Fixed Approach**: Transfers to EVERY destination replica, even if multiple destinations need the same file.
+
+**Example**:
+- File `file_client1.data` exists only on replica 5002
+- Replicas 5001 and 5000 both need it
+- Old bug: Transfer 5002→5001, mark as transferred, skip 5000 ❌
+- Fixed: Transfer 5002→5001, then 5002→5000 ✅
+
+### Message Types for MERGE
+
+```go
+// CHECK_APPEND_FILE_EXISTS: Check if append file exists on replica
+type CheckAppendFileExistsReq struct {
+    MessageType string `json:"message_type"`
+    AppendFile  string `json:"append_file"`
+}
+
+type CheckAppendFileExistsResp struct {
+    OK     bool   `json:"ok"`
+    Exists bool   `json:"exists"`
+    Err    string `json:"err,omitempty"`
+}
+
+// SEND_APPEND_FILE_TO_REPLICA: Request source to send file to destination
+type SendAppendFileToReplicaReq struct {
+    MessageType string `json:"message_type"`
+    AppendFile  string `json:"append_file"`
+    DestIP      string `json:"dest_ip"`
+    DestPort    int    `json:"dest_port"`
+    DestNodeID  uint64 `json:"dest_node_id"`
+}
+
+// RECEIVE_APPEND_FILE: Receive file from another replica
+type ReceiveAppendFileReq struct {
+    MessageType string `json:"message_type"`
+    AppendFile  string `json:"append_file"`
+    Data        []byte `json:"data"`
+}
+
+// MERGE_METADATA: Update local metadata with merged metadata
+type MergeMetadataReq struct {
+    MessageType string   `json:"message_type"`
+    FileID      string   `json:"file_id"`
+    Meta        FileMeta `json:"meta"`
+}
+
+// RECONSTRUCT_FILE: Request replica to reconstruct complete file
+type ReconstructFileReq struct {
+    MessageType string   `json:"message_type"`
+    FileID      string   `json:"file_id"`
+}
+```
+
+### Error Handling
+
+#### No Source Found
+- **Detection**: No replica has the append file in inventory
+- **Response**: Log error, continue with other files
+- **Cause**: File was never created or all copies lost
+
+#### Transfer Failure
+- **Detection**: RPC transfer fails
+- **Response**: Return error, merge operation fails
+- **Cause**: Network issues or disk full
+
+#### Reconstruction Failure
+- **Detection**: Replica fails to reconstruct file
+- **Response**: Return error, merge operation fails
+- **Cause**: Missing append files or metadata corruption
+
+#### Quorum Not Met
+- **Detection**: Less than N replicas succeed in any phase
+- **Response**: Return error
+- **Cause**: Network partitions or replica failures
+
+### Use Cases
+
+#### 1. Recovery After Append Deletion
+
+**Scenario**: User manually deletes append file from 2 replicas.
+
+**Flow**:
+1. MERGE collects metadata from all 3 replicas
+2. Finds that only replica 5002 has the append file
+3. Transfers append file from 5002 to 5001
+4. Transfers append file from 5002 to 5000
+5. Requests all replicas to reconstruct
+6. All replicas now have complete files
+
+**Log Example**:
+```
+[MERGE_START] Starting synchronized merge operation for file 'rtt.txt'
+[MERGE_METADATA_COLLECTED] Collected metadata from 3 replicas
+[MERGE_APPENDS_MERGED] Merged 1 unique append entries
+[MERGE_INVENTORY_COLLECTED] Collected inventory for 1 append files across 3 replicas
+[MERGE_MISSING_FILES_IDENTIFIED] Identified 2 missing files across 2 replicas
+[MERGE_TRANSFER_SUCCESS] Transferred rtt_client_... from 127.0.0.1:5002 to 127.0.0.1:5001
+[MERGE_TRANSFER_SUCCESS] Transferred rtt_client_... from 127.0.0.1:5002 to 127.0.0.1:5000
+[MERGE_SUCCESS] Successfully merged file 'rtt.txt'
+```
+
+#### 2. Convergence After Network Partition
+
+**Scenario**: Two replicas were partitioned and have different append histories.
+
+**Flow**:
+1. MERGE collects metadata from all replicas
+2. Unions and sorts all append entries (including duplicates)
+3. Distributes canonical append list to all replicas
+4. Transfers missing append files to ensure all replicas have all files
+5. Reconstructs all files
+6. All replicas converge to identical state
+
+#### 3. Manual Consistency Enforcement
+
+**Scenario**: System administrator wants to ensure all replicas are consistent.
+
+**Flow**:
+1. Run MERGE operation on the file
+2. System collects, reconciles, and distributes complete state
+3. All replicas converge to canonical state
+4. Returns success when all replicas are consistent
+
+### Performance Characteristics
+
+#### Latency
+- **Metadata Collection**: ~3 RPCs in parallel
+- **File Transfer**: Sequential transfers (depends on number of missing files)
+- **Reconstruction**: ~3 RPCs in parallel, plus local I/O time
+- **Total**: Typically 1-2 seconds for files with few appends
+
+#### Throughput
+- **Network Bound**: Limited by file transfer speed and replica I/O
+- **Sequential Transfers**: Files transferred one at a time
+- **Batch Operations**: Processes all missing files per destination
+
+#### Scalability
+- **Fixed Replicas**: N=3 replication factor
+- **File Size**: Limited by memory (all appends loaded)
+- **Concurrent Operations**: One MERGE at a time per file
+
+### Integration Points
+
+#### Module 2 Integration (Routing)
+
+```go
+// Get replica locations
+replicaIDs, replicaAddrs := mc.routingManager.GetReplicas(filename)
+```
+
+- Uses consistent hashing to resolve replicas
+- Works with current membership snapshot
+
+#### Module 3 Integration (File Operations)
+
+```go
+// Check file existence
+resp := mc.rpcClient.SendCheckAppendFileExistsRPC(endpoint, req)
+
+// Transfer file
+resp := mc.rpcClient.SendSendAppendFileToReplicaRPC(sourceEndpoint, transferReq)
+```
+
+- Uses existing RPC infrastructure
+- Leverages peer-to-peer file transfer
+
+### Testing & Validation
+
+#### Test Scenarios
+
+1. **Manual Append Deletion**: Delete appends from 1-2 replicas, run merge
+2. **Full Consistency**: All replicas have all appends, merge should be no-op
+3. **Missing File Recovery**: Only 1 replica has append, merge should replicate
+4. **Reconstruction**: Verify appends are merged into base file
+5. **Network Failures**: Some replicas unreachable during merge
+
+#### Log Events
+
+**Key Log Events for MERGE Operations**:
+- `MERGE_START`: Coordinator begins merge operation
+- `MERGE_METADATA_COLLECTED`: Collected metadata from N replicas
+- `MERGE_APPENDS_MERGED`: Merged N unique append entries
+- `MERGE_INVENTORY_COLLECTED`: Collected inventory for append files
+- `MERGE_MISSING_FILES_IDENTIFIED`: Identified missing files across replicas
+- `MERGE_TRANSFER_SUCCESS`: Successfully transferred file from source to destination
+- `MERGE_SUCCESS`: Successfully completed merge operation
+- `MERGE_ERROR`: Error during merge operation
+
+#### Example Log Output
+
+```
+[20:40:32.401] [MERGE_START] Starting synchronized merge operation for file 'rtt.txt'
+[20:40:32.408] [MERGE_METADATA_COLLECTED] Collected metadata from 3 replicas
+[20:40:32.408] [MERGE_APPENDS_MERGED] Merged 1 unique append entries
+[20:40:32.414] [MERGE_INVENTORY_COLLECTED] Collected inventory for 1 append files across 3 replicas
+[20:40:32.414] [MERGE_MISSING_FILES_IDENTIFIED] Identified 2 missing files across 2 replicas
+[20:40:32.417] [MERGE_TRANSFER_SUCCESS] Transferred rtt_client_... from 127.0.0.1:5002 to 127.0.0.1:5001
+[20:40:32.444] [MERGE_SUCCESS] Successfully merged file 'rtt.txt'
+```
+
+### Comparison with Traditional Merge Algorithms
+
+| Aspect | Traditional Merge | HyDFS MERGE |
+|--------|------------------|-------------|
+| **Metadata Collection** | Latest N replicas | ALL replicas |
+| **Conflict Resolution** | Last-write-wins | Timestamp-based union |
+| **File Transfer** | Re-fetch from all | Selective P2P transfer |
+| **Quorum** | R/N replicas | All N replicas |
+| **Consistency** | Eventual | Canonical convergence |
+| **Reconstruction** | Not performed | Local reconstruction |
+
+### CLI Integration
+
+The MERGE operation is integrated into the CLI with the following command:
+
+```bash
+> merge <remotefile>
+```
+
+**Example Usage**:
+```bash
+# Append to file multiple times
+> append append1.txt remote_file.txt
+> append append2.txt remote_file.txt
+> append append3.txt remote_file.txt
+
+# Merge to ensure consistency
+> merge remote_file.txt
+Successfully merged file 'remote_file.txt'
+
+# Get the merged file
+> get remote_file.txt localcopy.txt
+Successfully retrieved 'remote_file.txt' (10547104 bytes) -> 'localcopy.txt'
+```
+
 ## Future Enhancements
 
 ### Planned Features

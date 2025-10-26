@@ -185,6 +185,14 @@ func runCLI(membershipList *membership.MembershipList, gossipNode *membership.Go
 			remoteFile := parts[2]
 			loggerInstance.Log("CLI_COMMAND", fmt.Sprintf("User issued append command: %s -> %s", localFile, remoteFile))
 			handleAppend(fileSystem, localFile, remoteFile, loggerInstance)
+		case "merge":
+			if len(parts) < 2 {
+				fmt.Println("Usage: merge <remotefile>")
+				continue
+			}
+			remoteFile := parts[1]
+			loggerInstance.Log("CLI_COMMAND", fmt.Sprintf("User issued merge command: %s", remoteFile))
+			handleMerge(fileSystem, remoteFile, loggerInstance)
 		case "quit":
 			loggerInstance.Log("CLI_COMMAND", "User issued quit command")
 			fmt.Println("Exiting...")
@@ -327,4 +335,17 @@ func handleAppend(fileSystem *filesystem.FileSystem, localFile string, remoteFil
 
 	fmt.Printf("Successfully appended '%s' (%d bytes) -> '%s'\n", localFile, len(data), remoteFile)
 	loggerInstance.Log("APPEND_SUCCESS", fmt.Sprintf("Successfully appended %s (%d bytes) -> %s", localFile, len(data), remoteFile))
+}
+
+func handleMerge(fileSystem *filesystem.FileSystem, remoteFile string, loggerInstance *logger.Logger) {
+	// Merge remote file
+	err := fileSystem.MergeFile(remoteFile)
+	if err != nil {
+		fmt.Printf("Error merging remote file '%s': %v\n", remoteFile, err)
+		loggerInstance.Log("MERGE_ERROR", fmt.Sprintf("Failed to merge remote file %s: %v", remoteFile, err))
+		return
+	}
+
+	fmt.Printf("Successfully merged '%s'\n", remoteFile)
+	loggerInstance.Log("MERGE_SUCCESS", fmt.Sprintf("Successfully merged %s", remoteFile))
 }

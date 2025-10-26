@@ -32,7 +32,8 @@ type ReadFileResp struct {
 
 // Metadata operation messages
 type ReadMetaReq struct {
-	FileID string `json:"file_id"`
+	MessageType string `json:"message_type"` // "READ_META"
+	FileID      string `json:"file_id"`
 }
 
 type ReadMetaResp struct {
@@ -98,6 +99,92 @@ type ReplicateFileReq struct {
 }
 
 type ReplicateFileResp struct {
+	OK  bool   `json:"ok"`
+	Err string `json:"err,omitempty"`
+}
+
+// MERGE operation messages
+type CheckAppendFileExistsReq struct {
+	MessageType string `json:"message_type"` // "CHECK_APPEND_FILE_EXISTS"
+	AppendFile  string `json:"append_file"`  // Filename to check
+}
+
+type CheckAppendFileExistsResp struct {
+	OK     bool   `json:"ok"`
+	Exists bool   `json:"exists"`
+	Err    string `json:"err,omitempty"`
+}
+
+type SendAppendFileToReplicaReq struct {
+	MessageType string `json:"message_type"` // "SEND_APPEND_FILE_TO_REPLICA"
+	AppendFile  string `json:"append_file"`  // Filename to transfer
+	DestIP      string `json:"dest_ip"`      // Destination IP
+	DestPort    int    `json:"dest_port"`    // Destination TCP port
+	DestNodeID  uint64 `json:"dest_node_id"` // Destination node ID
+}
+
+type SendAppendFileToReplicaResp struct {
+	OK  bool   `json:"ok"`
+	Err string `json:"err,omitempty"`
+}
+
+type TransferAppendFileReq struct {
+	MessageType string `json:"message_type"` // "TRANSFER_APPEND_FILE"
+	AppendFile  string `json:"append_file"`  // Filename
+	AppendData  []byte `json:"append_data"`  // File content
+	SourceIP    string `json:"source_ip"`    // Source IP (for logging)
+	SourcePort  int    `json:"source_port"`  // Source port (for logging)
+}
+
+type TransferAppendFileResp struct {
+	OK  bool   `json:"ok"`
+	Err string `json:"err,omitempty"`
+}
+
+// RECEIVE_APPEND_FILE operation messages
+type ReceiveAppendFileReq struct {
+	MessageType string `json:"message_type"` // "RECEIVE_APPEND_FILE"
+	AppendFile  string `json:"append_file"`  // Filename
+	Data        []byte `json:"data"`         // File content
+}
+
+type ReceiveAppendFileResp struct {
+	OK  bool   `json:"ok"`
+	Err string `json:"err,omitempty"`
+}
+
+type MergeMetadataReq struct {
+	MessageType string   `json:"message_type"` // "MERGE_METADATA"
+	FileID      string   `json:"file_id"`      // File ID
+	Meta        FileMeta `json:"meta"`         // Merged metadata
+}
+
+type MergeMetadataResp struct {
+	OK  bool   `json:"ok"`
+	Err string `json:"err,omitempty"`
+}
+
+// RECONSTRUCT_FILE operation messages
+type ReconstructFileReq struct {
+	MessageType string   `json:"message_type"` // "RECONSTRUCT_FILE"
+	FileID      string   `json:"file_id"`      // File ID
+	Meta        FileMeta `json:"meta"`         // Merged metadata with appends
+}
+
+type ReconstructFileResp struct {
+	OK  bool   `json:"ok"`
+	Err string `json:"err,omitempty"`
+}
+
+// TRANSFER_ACK operation messages
+type TransferAckReq struct {
+	MessageType string `json:"message_type"`  // "TRANSFER_ACK"
+	AppendFile  string `json:"append_file"`   // Filename that was transferred
+	Success     bool   `json:"success"`       // Whether transfer succeeded
+	Err         string `json:"err,omitempty"` // Error message if failed
+}
+
+type TransferAckResp struct {
 	OK  bool   `json:"ok"`
 	Err string `json:"err,omitempty"`
 }
