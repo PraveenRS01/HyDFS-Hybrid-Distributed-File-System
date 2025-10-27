@@ -1,0 +1,65 @@
+package filesystem
+
+import (
+	"fmt"
+
+	"hydfs/internal/logger"
+)
+
+// ReplicateHandler handles incoming REPLICATE_FILE requests
+type ReplicateHandler struct {
+	localStore LocalStore
+	logger     *logger.Logger
+}
+
+// NewReplicateHandler creates a new replicate handler
+func NewReplicateHandler(localStore LocalStore, logger *logger.Logger) *ReplicateHandler {
+	return &ReplicateHandler{
+		localStore: localStore,
+		logger:     logger,
+	}
+}
+
+// HandleReplicateFile processes REPLICATE_FILE request
+func (rh *ReplicateHandler) HandleReplicateFile(req ReplicateFileReq) ReplicateFileResp {
+	if rh.logger != nil {
+		rh.logger.Log("REPLICATE_FILE_START", fmt.Sprintf("Replicating file %s (base=%d bytes, appends=%d files)", 
+			req.FileID, len(req.BaseFile), len(req.AppendFiles)))
+	}
+
+	// 1. Write base file
+	err := rh.localStore.WriteFile(req.FileID, req.BaseFile)
+	if err != nil {
+		if rh.logger != nil {
+			rh.logger.Log("REPLICATE_FILE_ERROR", fmt.Sprintf("Failed to write base file %s: %v", req.FileID, err))
+		}
+		return ReplicateFileResp{OK: false, Err: err.Error()}
+	}
+
+	// 2. Write all append files
+	for appendFilename, appendData := range req.AppendFiles {
+		err := rh.localStore.WriteAppendFile(appendFilename, appendData)
+		if err != nil {
+			if rh.logger != nil {
+				rh.logger.Log("REPLICATE_APPEND_ERROR", fmt.Sprintf("Failed to write append file %s: %v", appendFilename, err))
+			}
+			return ReplicateFileResp{OK: false, Err: err.Error()}
+		}
+	}
+
+	// 3. Write metadata
+	err = rh.localStore.WriteMeta(req.FileID, req.Meta)
+	if err != nil {
+		if rh.logger != nil {
+			rh.logger.Log("REPLICATE_META_ERROR", fmt.Sprintf("Failed to write metadata %s: %v", req.FileID, err))
+		}
+		return ReplicateFileResp{OK: false, Err: err.Error()}
+	}
+
+	if rh.logger != nil {
+		rh.logger.Log("REPLICATE_FILE_SUCCESS", fmt.Sprintf("Successfully replicated file %s (base=%d bytes, appends=%d files, meta length=%d)", 
+			req.FileID, len(req.BaseFile), len(req.AppendFiles), req.Meta.Length))
+	}
+
+	return ReplicateFileResp{OK: true}
+}

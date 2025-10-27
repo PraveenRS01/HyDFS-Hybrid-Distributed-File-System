@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"hydfs/internal/filesystem"
 	"hydfs/internal/logger"
 	"hydfs/internal/membership"
 	"hydfs/internal/network"
@@ -93,11 +94,28 @@ func main() {
 	gossipNode := membership.NewGossipNode(membershipList, udpServer, gossipConfig, *isIntroducer, loggerInstance)
 	defer gossipNode.Stop()
 
+	// Create filesystem (handles all orchestration internally)
+	fileSystem := filesystem.NewFileSystem(udpServer, *nodeID, loggerInstance)
+	if fileSystem == nil {
+		fmt.Println("Error: failed to create filesystem")
+		os.Exit(1)
+	}
+
+	// Subscribe filesystem to membership changes
+	fileSystem.SubscribeToMembershipChanges(gossipNode)
+
+	// Start all filesystem services (including re-replication)
+	if err := fileSystem.Start(); err != nil {
+		fmt.Printf("Error: failed to start filesystem services: %v\n", err)
+		os.Exit(1)
+	}
+	defer fileSystem.Stop()
+
 	fmt.Println("HyDFS node initialized successfully!")
-	fmt.Println("Commands: join | list_mem | list_self | leave | quit")
+	fmt.Println("Commands: join | list_mem | list_self | leave | quit | create <localfile> <remotefile> | get <remotefile> <localfile> | append <localfile> <remotefile>")
 
 	// Start CLI
-	runCLI(membershipList, gossipNode, *introducerHost, *introducerPort, *isIntroducer, loggerInstance)
+	runCLI(membershipList, gossipNode, fileSystem, *introducerHost, *introducerPort, *isIntroducer, loggerInstance)
 }
 
 func parsePortFromNodeID(nodeID string) (int, error) {
@@ -108,7 +126,7 @@ func parsePortFromNodeID(nodeID string) (int, error) {
 	return strconv.Atoi(parts[1])
 }
 
-func runCLI(membershipList *membership.MembershipList, gossipNode *membership.GossipNode, introducerHost string, introducerPort int, isIntroducer bool, loggerInstance *logger.Logger) {
+func runCLI(membershipList *membership.MembershipList, gossipNode *membership.GossipNode, fileSystem *filesystem.FileSystem, introducerHost string, introducerPort int, isIntroducer bool, loggerInstance *logger.Logger) {
 	// Simple CLI for testing
 	scanner := bufio.NewScanner(os.Stdin)
 
@@ -140,6 +158,41 @@ func runCLI(membershipList *membership.MembershipList, gossipNode *membership.Go
 		case "leave":
 			loggerInstance.Log("CLI_COMMAND", "User issued leave command")
 			handleLeave(gossipNode, loggerInstance)
+		case "create":
+			if len(parts) < 3 {
+				fmt.Println("Usage: create <localfile> <remotefile>")
+				continue
+			}
+			localFile := parts[1]
+			remoteFile := parts[2]
+			loggerInstance.Log("CLI_COMMAND", fmt.Sprintf("User issued create command: %s -> %s", localFile, remoteFile))
+			handleCreate(fileSystem, localFile, remoteFile, loggerInstance)
+		case "get":
+			if len(parts) < 3 {
+				fmt.Println("Usage: get <remotefile> <localfile>")
+				continue
+			}
+			remoteFile := parts[1]
+			localFile := parts[2]
+			loggerInstance.Log("CLI_COMMAND", fmt.Sprintf("User issued get command: %s -> %s", remoteFile, localFile))
+			handleGet(fileSystem, remoteFile, localFile, loggerInstance)
+		case "append":
+			if len(parts) < 3 {
+				fmt.Println("Usage: append <localfile> <remotefile>")
+				continue
+			}
+			localFile := parts[1]
+			remoteFile := parts[2]
+			loggerInstance.Log("CLI_COMMAND", fmt.Sprintf("User issued append command: %s -> %s", localFile, remoteFile))
+			handleAppend(fileSystem, localFile, remoteFile, loggerInstance)
+		case "merge":
+			if len(parts) < 2 {
+				fmt.Println("Usage: merge <remotefile>")
+				continue
+			}
+			remoteFile := parts[1]
+			loggerInstance.Log("CLI_COMMAND", fmt.Sprintf("User issued merge command: %s", remoteFile))
+			handleMerge(fileSystem, remoteFile, loggerInstance)
 		case "quit":
 			loggerInstance.Log("CLI_COMMAND", "User issued quit command")
 			fmt.Println("Exiting...")
@@ -147,7 +200,7 @@ func runCLI(membershipList *membership.MembershipList, gossipNode *membership.Go
 		default:
 			loggerInstance.Log("CLI_ERROR", fmt.Sprintf("Unknown command: %s", command))
 			fmt.Printf("Unknown command: %s\n", command)
-			fmt.Println("Available commands: join | list_mem | list_self | leave | quit")
+			fmt.Println("Available commands: join | list_mem | list_self | leave | quit | create <localfile> <remotefile> | get <remotefile> <localfile> | append <localfile> <remotefile>")
 		}
 	}
 }
@@ -220,4 +273,79 @@ func handleLeave(gossipNode *membership.GossipNode, loggerInstance *logger.Logge
 
 	fmt.Println("Leave initiated successfully")
 	loggerInstance.Log("LEAVE_SUCCESS", "Leave initiated successfully")
+}
+
+func handleCreate(fileSystem *filesystem.FileSystem, localFile string, remoteFile string, loggerInstance *logger.Logger) {
+	// Read local file
+	data, err := os.ReadFile(localFile)
+	if err != nil {
+		fmt.Printf("Error reading local file '%s': %v\n", localFile, err)
+		loggerInstance.Log("CREATE_ERROR", fmt.Sprintf("Failed to read local file %s: %v", localFile, err))
+		return
+	}
+
+	// Create remote file
+	err = fileSystem.CreateFile(remoteFile, data)
+	if err != nil {
+		fmt.Printf("Error creating remote file '%s': %v\n", remoteFile, err)
+		loggerInstance.Log("CREATE_ERROR", fmt.Sprintf("Failed to create remote file %s: %v", remoteFile, err))
+	} else {
+		fmt.Printf("Successfully created '%s' (%d bytes)\n", remoteFile, len(data))
+		loggerInstance.Log("CREATE_SUCCESS", fmt.Sprintf("Successfully created %s (%d bytes)", remoteFile, len(data)))
+	}
+}
+
+func handleGet(fileSystem *filesystem.FileSystem, remoteFile string, localFile string, loggerInstance *logger.Logger) {
+	// Get remote file
+	data, err := fileSystem.GetFile(remoteFile)
+	if err != nil {
+		fmt.Printf("Error getting remote file '%s': %v\n", remoteFile, err)
+		loggerInstance.Log("GET_ERROR", fmt.Sprintf("Failed to get remote file %s: %v", remoteFile, err))
+		return
+	}
+
+	// Write to local file
+	err = os.WriteFile(localFile, data, 0644)
+	if err != nil {
+		fmt.Printf("Error writing to local file '%s': %v\n", localFile, err)
+		loggerInstance.Log("GET_ERROR", fmt.Sprintf("Failed to write to local file %s: %v", localFile, err))
+		return
+	}
+
+	fmt.Printf("Successfully retrieved '%s' (%d bytes) -> '%s'\n", remoteFile, len(data), localFile)
+	loggerInstance.Log("GET_SUCCESS", fmt.Sprintf("Successfully retrieved %s (%d bytes) -> %s", remoteFile, len(data), localFile))
+}
+
+func handleAppend(fileSystem *filesystem.FileSystem, localFile string, remoteFile string, loggerInstance *logger.Logger) {
+	// Read local file
+	data, err := os.ReadFile(localFile)
+	if err != nil {
+		fmt.Printf("Error reading local file '%s': %v\n", localFile, err)
+		loggerInstance.Log("APPEND_ERROR", fmt.Sprintf("Failed to read local file %s: %v", localFile, err))
+		return
+	}
+
+	// Append to remote file
+	err = fileSystem.AppendFile(remoteFile, data)
+	if err != nil {
+		fmt.Printf("Error appending to remote file '%s': %v\n", remoteFile, err)
+		loggerInstance.Log("APPEND_ERROR", fmt.Sprintf("Failed to append to remote file %s: %v", remoteFile, err))
+		return
+	}
+
+	fmt.Printf("Successfully appended '%s' (%d bytes) -> '%s'\n", localFile, len(data), remoteFile)
+	loggerInstance.Log("APPEND_SUCCESS", fmt.Sprintf("Successfully appended %s (%d bytes) -> %s", localFile, len(data), remoteFile))
+}
+
+func handleMerge(fileSystem *filesystem.FileSystem, remoteFile string, loggerInstance *logger.Logger) {
+	// Merge remote file
+	err := fileSystem.MergeFile(remoteFile)
+	if err != nil {
+		fmt.Printf("Error merging remote file '%s': %v\n", remoteFile, err)
+		loggerInstance.Log("MERGE_ERROR", fmt.Sprintf("Failed to merge remote file %s: %v", remoteFile, err))
+		return
+	}
+
+	fmt.Printf("Successfully merged '%s'\n", remoteFile)
+	loggerInstance.Log("MERGE_SUCCESS", fmt.Sprintf("Successfully merged %s", remoteFile))
 }
