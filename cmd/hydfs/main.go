@@ -112,7 +112,7 @@ func main() {
 	defer fileSystem.Stop()
 
 	fmt.Println("HyDFS node initialized successfully!")
-	fmt.Println("Commands: join | list_mem | list_self | leave | quit | create <localfile> <remotefile> | get <remotefile> <localfile> | append <localfile> <remotefile>")
+	fmt.Println("Commands: join | list_mem | list_self | leave | quit | create <localfile> <remotefile> | get <remotefile> <localfile> | append <localfile> <remotefile> | merge <remotefile> | getfromreplica <VM_address> <remotefile> <localfile>")
 
 	// Start CLI
 	runCLI(membershipList, gossipNode, fileSystem, *introducerHost, *introducerPort, *isIntroducer, loggerInstance)
@@ -193,6 +193,18 @@ func runCLI(membershipList *membership.MembershipList, gossipNode *membership.Go
 			remoteFile := parts[1]
 			loggerInstance.Log("CLI_COMMAND", fmt.Sprintf("User issued merge command: %s", remoteFile))
 			handleMerge(fileSystem, remoteFile, loggerInstance)
+		case "getfromreplica":
+			if len(parts) < 4 {
+				fmt.Println("Usage: getfromreplica <VM_address> <remotefile> <localfile>")
+				fmt.Println("Example: getfromreplica 127.0.0.1:5001 food1.txt local_food1.txt")
+				fmt.Println("Example: getfromreplica 172.22.156.10:5000 food1.txt local_food1.txt")
+				continue
+			}
+			vmAddress := parts[1]
+			remoteFile := parts[2]
+			localFile := parts[3]
+			loggerInstance.Log("CLI_COMMAND", fmt.Sprintf("User issued getfromreplica command: %s from %s -> %s", remoteFile, vmAddress, localFile))
+			handleGetFromReplica(fileSystem, vmAddress, remoteFile, localFile, loggerInstance)
 		case "quit":
 			loggerInstance.Log("CLI_COMMAND", "User issued quit command")
 			fmt.Println("Exiting...")
@@ -200,7 +212,7 @@ func runCLI(membershipList *membership.MembershipList, gossipNode *membership.Go
 		default:
 			loggerInstance.Log("CLI_ERROR", fmt.Sprintf("Unknown command: %s", command))
 			fmt.Printf("Unknown command: %s\n", command)
-			fmt.Println("Available commands: join | list_mem | list_self | leave | quit | create <localfile> <remotefile> | get <remotefile> <localfile> | append <localfile> <remotefile>")
+			fmt.Println("Available commands: join | list_mem | list_self | leave | quit | create <localfile> <remotefile> | get <remotefile> <localfile> | append <localfile> <remotefile> | merge <remotefile> | getfromreplica <VM_address> <remotefile> <localfile>")
 		}
 	}
 }
@@ -348,4 +360,25 @@ func handleMerge(fileSystem *filesystem.FileSystem, remoteFile string, loggerIns
 
 	fmt.Printf("Successfully merged '%s'\n", remoteFile)
 	loggerInstance.Log("MERGE_SUCCESS", fmt.Sprintf("Successfully merged %s", remoteFile))
+}
+
+func handleGetFromReplica(fileSystem *filesystem.FileSystem, vmAddress string, remoteFile string, localFile string, loggerInstance *logger.Logger) {
+	// Get file directly from specified replica
+	data, err := fileSystem.GetFileFromReplica(vmAddress, remoteFile)
+	if err != nil {
+		fmt.Printf("Error getting '%s' from replica %s: %v\n", remoteFile, vmAddress, err)
+		loggerInstance.Log("GET_FROM_REPLICA_ERROR", fmt.Sprintf("Failed to get %s from replica %s: %v", remoteFile, vmAddress, err))
+		return
+	}
+
+	// Write to local file
+	err = os.WriteFile(localFile, data, 0644)
+	if err != nil {
+		fmt.Printf("Error writing to local file '%s': %v\n", localFile, err)
+		loggerInstance.Log("GET_FROM_REPLICA_ERROR", fmt.Sprintf("Failed to write to local file %s: %v", localFile, err))
+		return
+	}
+
+	fmt.Printf("Successfully retrieved '%s' from replica %s (%d bytes) -> '%s'\n", remoteFile, vmAddress, len(data), localFile)
+	loggerInstance.Log("GET_FROM_REPLICA_SUCCESS", fmt.Sprintf("Successfully retrieved %s from replica %s (%d bytes) -> %s", remoteFile, vmAddress, len(data), localFile))
 }

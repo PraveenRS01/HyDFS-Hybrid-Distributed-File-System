@@ -3,6 +3,7 @@ package filesystem
 import (
 	"fmt"
 	"net"
+	"time"
 
 	"hydfs/internal/logger"
 	"hydfs/internal/membership"
@@ -12,16 +13,18 @@ import (
 
 // FileSystem is the main coordinator for all file operations
 type FileSystem struct {
-	createCoordinator    *CreateCoordinator
-	getCoordinator       *GetCoordinator
-	appendCoordinator    *AppendCoordinator
-	mergeCoordinator     *MergeCoordinator
-	handler              *FileSystemHandler
-	localStore           LocalStore
-	routingManager       *routing.RoutingManager
-	tcpServer            *network.TCPServer
-	logger               *logger.Logger
-	reReplicationService *ReReplicationService
+	createCoordinator         *CreateCoordinator
+	getCoordinator            *GetCoordinator
+	getFromReplicaCoordinator *GetFromReplicaCoordinator
+	appendCoordinator         *AppendCoordinator
+	mergeCoordinator          *MergeCoordinator
+	handler                   *FileSystemHandler
+	localStore                LocalStore
+	routingManager            *routing.RoutingManager
+	tcpServer                 *network.TCPServer
+	logger                    *logger.Logger
+	reReplicationService      *ReReplicationService
+	backgroundMergeService    *BackgroundMergeService
 }
 
 // NewFileSystem creates a new filesystem instance
@@ -50,6 +53,7 @@ func NewFileSystem(udpServer *network.UDPServer, nodeIDStr string, logger *logge
 	// Create coordinators
 	createCoordinator := NewCreateCoordinator(routingManager, rpcClient, logger)
 	getCoordinator := NewGetCoordinator(routingManager, rpcClient, localStore, logger)
+	getFromReplicaCoordinator := NewGetFromReplicaCoordinator(rpcClient, logger)
 	appendCoordinator := NewAppendCoordinator(routingManager, rpcClient, logger)
 	mergeCoordinator := NewMergeCoordinator(routingManager, rpcClient, logger)
 
@@ -66,17 +70,30 @@ func NewFileSystem(udpServer *network.UDPServer, nodeIDStr string, logger *logge
 	// Create re-replication service
 	reReplicationService := NewReReplicationService(routingManager, rpcClient, localStore, logger, selfNodeID)
 
+	// Create background merge service (30s interval, 60s time threshold)
+	backgroundMergeService := NewBackgroundMergeService(
+		mergeCoordinator,
+		localStore,
+		routingManager,
+		logger,
+		selfNodeID,
+		30*time.Second, // Scan interval: every 30 seconds
+		60*time.Second, // Time threshold: wait 60s after last append before merging
+	)
+
 	return &FileSystem{
-		createCoordinator:    createCoordinator,
-		getCoordinator:       getCoordinator,
-		appendCoordinator:    appendCoordinator,
-		mergeCoordinator:     mergeCoordinator,
-		handler:              handler,
-		localStore:           localStore,
-		routingManager:       routingManager,
-		tcpServer:            tcpServer,
-		logger:               logger,
-		reReplicationService: reReplicationService,
+		createCoordinator:         createCoordinator,
+		getCoordinator:            getCoordinator,
+		getFromReplicaCoordinator: getFromReplicaCoordinator,
+		appendCoordinator:         appendCoordinator,
+		mergeCoordinator:          mergeCoordinator,
+		handler:                   handler,
+		localStore:                localStore,
+		routingManager:            routingManager,
+		tcpServer:                 tcpServer,
+		logger:                    logger,
+		reReplicationService:      reReplicationService,
+		backgroundMergeService:    backgroundMergeService,
 	}
 }
 
@@ -105,6 +122,9 @@ func (fs *FileSystem) Start() error {
 	// Start re-replication service (event-driven)
 	fs.reReplicationService.Start()
 
+	// Start background merge service (periodic)
+	fs.backgroundMergeService.Start()
+
 	// Handle TCP connections
 	go fs.HandleTCPConnections()
 
@@ -118,6 +138,9 @@ func (fs *FileSystem) StopTCPServer() error {
 
 // Stop stops all filesystem services
 func (fs *FileSystem) Stop() error {
+	// Stop background merge service
+	fs.backgroundMergeService.Stop()
+
 	// Stop re-replication service
 	fs.reReplicationService.Stop()
 
@@ -149,6 +172,11 @@ func (fs *FileSystem) CreateFile(filename string, data []byte) error {
 // GetFile initiates GET operation
 func (fs *FileSystem) GetFile(filename string) ([]byte, error) {
 	return fs.getCoordinator.GetFile(filename)
+}
+
+// GetFileFromReplica initiates direct GET from specific replica (bypasses routing/quorum)
+func (fs *FileSystem) GetFileFromReplica(vmAddress string, filename string) ([]byte, error) {
+	return fs.getFromReplicaCoordinator.GetFromReplica(vmAddress, filename)
 }
 
 // AppendFile initiates APPEND operation

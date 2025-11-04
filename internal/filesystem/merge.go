@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"hydfs/internal/logger"
@@ -18,6 +19,10 @@ type MergeCoordinator struct {
 	routingManager *routing.RoutingManager
 	rpcClient      *RPCClient
 	logger         *logger.Logger
+
+	// Merge coordination: prevent concurrent merges on same file
+	activeMerges map[string]bool
+	mergeMutex   sync.Mutex
 }
 
 // NewMergeCoordinator creates a new MERGE coordinator
@@ -26,11 +31,33 @@ func NewMergeCoordinator(routingManager *routing.RoutingManager, rpcClient *RPCC
 		routingManager: routingManager,
 		rpcClient:      rpcClient,
 		logger:         logger,
+		activeMerges:   make(map[string]bool),
 	}
 }
 
 // MergeFile initiates MERGE operation with perfect synchronization
 func (mc *MergeCoordinator) MergeFile(filename string) error {
+	// Check if merge is already running for this file
+	mc.mergeMutex.Lock()
+	if mc.activeMerges[filename] {
+		// Merge already in progress, skip
+		mc.mergeMutex.Unlock()
+		if mc.logger != nil {
+			mc.logger.Log("MERGE_SKIPPED", fmt.Sprintf("Merge already in progress for '%s', skipping", filename))
+		}
+		return fmt.Errorf("merge already in progress for file: %s", filename)
+	}
+	// Mark file as being merged
+	mc.activeMerges[filename] = true
+	mc.mergeMutex.Unlock()
+
+	// Ensure we release the lock when done (success or failure)
+	defer func() {
+		mc.mergeMutex.Lock()
+		delete(mc.activeMerges, filename)
+		mc.mergeMutex.Unlock()
+	}()
+
 	if mc.logger != nil {
 		mc.logger.Log("MERGE_START", fmt.Sprintf("Starting synchronized merge operation for file '%s'", filename))
 	}
@@ -922,4 +949,200 @@ func (mh *MergeHandler) HandleTransferAck(req TransferAckReq) TransferAckResp {
 
 	// Simply acknowledge the ACK
 	return TransferAckResp{OK: true}
+}
+
+// ============================================================================
+// BACKGROUND MERGE SERVICE
+// ============================================================================
+
+// BackgroundMergeService manages periodic automatic merging of files
+type BackgroundMergeService struct {
+	mergeCoordinator *MergeCoordinator
+	localStore       LocalStore
+	routingManager   *routing.RoutingManager
+	logger           *logger.Logger
+	selfNodeID       routing.NodeID
+
+	// Configuration
+	mergeInterval      time.Duration // How often to scan for files to merge
+	mergeTimeThreshold time.Duration // Minimum time since last append before merge
+
+	// State management
+	isRunning bool
+	stopChan  chan struct{}
+	ticker    *time.Ticker
+}
+
+// NewBackgroundMergeService creates a new background merge service
+func NewBackgroundMergeService(
+	mergeCoordinator *MergeCoordinator,
+	localStore LocalStore,
+	routingManager *routing.RoutingManager,
+	logger *logger.Logger,
+	selfNodeID routing.NodeID,
+	mergeInterval time.Duration,
+	mergeTimeThreshold time.Duration,
+) *BackgroundMergeService {
+	return &BackgroundMergeService{
+		mergeCoordinator:   mergeCoordinator,
+		localStore:         localStore,
+		routingManager:     routingManager,
+		logger:             logger,
+		selfNodeID:         selfNodeID,
+		mergeInterval:      mergeInterval,
+		mergeTimeThreshold: mergeTimeThreshold,
+		isRunning:          false,
+		stopChan:           make(chan struct{}),
+	}
+}
+
+// Start starts the background merge service
+func (bms *BackgroundMergeService) Start() {
+	if bms.isRunning {
+		return
+	}
+
+	bms.isRunning = true
+	bms.ticker = time.NewTicker(bms.mergeInterval)
+
+	if bms.logger != nil {
+		bms.logger.Log("BACKGROUND_MERGE_STARTED",
+			fmt.Sprintf("Background merge service started (interval: %v, time_threshold: %v)",
+				bms.mergeInterval, bms.mergeTimeThreshold))
+	}
+
+	go bms.run()
+}
+
+// run is the main event loop for background merge
+func (bms *BackgroundMergeService) run() {
+	for {
+		select {
+		case <-bms.ticker.C:
+			// Periodic tick - scan and merge eligible files
+			bms.scanAndMergeLocalFiles()
+
+		case <-bms.stopChan:
+			// Stop signal received
+			bms.ticker.Stop()
+			bms.isRunning = false
+			if bms.logger != nil {
+				bms.logger.Log("BACKGROUND_MERGE_STOPPED", "Background merge service stopped")
+			}
+			return
+		}
+	}
+}
+
+// scanAndMergeLocalFiles scans all local files and triggers merge for eligible ones
+func (bms *BackgroundMergeService) scanAndMergeLocalFiles() {
+	if bms.logger != nil {
+		bms.logger.Log("AUTO_MERGE_SCAN_START", "Starting automatic merge scan of local files")
+	}
+
+	// Phase 1: Discovery - get all local files
+	localFiles := bms.localStore.ListFiles()
+
+	if len(localFiles) == 0 {
+		if bms.logger != nil {
+			bms.logger.Log("AUTO_MERGE_SCAN_COMPLETE", "No local files found")
+		}
+		return
+	}
+
+	// Counters for summary
+	totalFiles := len(localFiles)
+	mergedCount := 0
+	skippedNotPrimary := 0
+	skippedNoAppends := 0
+	skippedTooRecent := 0
+	errorCount := 0
+
+	// Phase 2: Filter and Merge (per file)
+	for _, fileID := range localFiles {
+		// 2a. Check if this node is the PRIMARY replica for this file
+		replicaIDs, _ := bms.routingManager.GetReplicas(fileID)
+		if len(replicaIDs) == 0 || replicaIDs[0] != bms.selfNodeID {
+			// Not primary replica, skip
+			skippedNotPrimary++
+			continue
+		}
+
+		// 2b. Check merge eligibility by reading metadata
+		meta, err := bms.localStore.ReadMeta(fileID)
+		if err != nil {
+			// Failed to read metadata, skip with error
+			if bms.logger != nil {
+				bms.logger.Log("AUTO_MERGE_ERROR",
+					fmt.Sprintf("Failed to read metadata for %s: %v", fileID, err))
+			}
+			errorCount++
+			continue
+		}
+
+		// Check if file has pending appends
+		if len(meta.Appends) == 0 {
+			// No pending appends, skip
+			skippedNoAppends++
+			continue
+		}
+
+		// Check time since last append
+		timeSinceLastAppend := time.Since(time.Unix(meta.LastUpdateTS, 0))
+		if timeSinceLastAppend < bms.mergeTimeThreshold {
+			// Too recent, wait for threshold
+			skippedTooRecent++
+			continue
+		}
+
+		// 2c. File is eligible for merge - trigger merge (non-blocking)
+		if bms.logger != nil {
+			bms.logger.Log("AUTO_MERGE_TRIGGER",
+				fmt.Sprintf("Triggering automatic merge for '%s' (appends: %d, time_since_last: %v)",
+					fileID, len(meta.Appends), timeSinceLastAppend))
+		}
+
+		// Execute merge
+		err = bms.mergeCoordinator.MergeFile(fileID)
+		if err != nil {
+			// Merge failed, log error and continue with other files
+			if bms.logger != nil {
+				bms.logger.Log("AUTO_MERGE_FAILED",
+					fmt.Sprintf("Automatic merge failed for '%s': %v", fileID, err))
+			}
+			errorCount++
+		} else {
+			// Merge succeeded
+			if bms.logger != nil {
+				bms.logger.Log("AUTO_MERGE_SUCCESS",
+					fmt.Sprintf("Automatic merge completed successfully for '%s'", fileID))
+			}
+			mergedCount++
+		}
+	}
+
+	// Phase 3: Summary
+	if bms.logger != nil {
+		bms.logger.Log("AUTO_MERGE_SCAN_COMPLETE",
+			fmt.Sprintf("Scan complete: total=%d, merged=%d, skipped_not_primary=%d, skipped_no_appends=%d, skipped_too_recent=%d, errors=%d",
+				totalFiles, mergedCount, skippedNotPrimary, skippedNoAppends, skippedTooRecent, errorCount))
+	}
+}
+
+// Stop stops the background merge service
+func (bms *BackgroundMergeService) Stop() {
+	if !bms.isRunning {
+		return
+	}
+
+	if bms.logger != nil {
+		bms.logger.Log("BACKGROUND_MERGE_STOPPING", "Stopping background merge service")
+	}
+
+	select {
+	case <-bms.stopChan:
+		// Already stopped
+	default:
+		close(bms.stopChan)
+	}
 }
