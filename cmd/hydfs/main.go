@@ -26,8 +26,8 @@ func main() {
 
 	// Gossip configuration
 	gossipInterval := flag.Duration("gossip-interval", 500*time.Millisecond, "Gossip interval")
-	failTimeout := flag.Duration("fail-timeout", 2*time.Second, "Failure timeout")
-	suspectTimeout := flag.Duration("suspect-timeout", 1*time.Second, "Suspect timeout")
+	failTimeout := flag.Duration("fail-timeout", 4*time.Second, "Failure timeout")
+	suspectTimeout := flag.Duration("suspect-timeout", 2*time.Second, "Suspect timeout")
 	cleanupTimeout := flag.Duration("cleanup-timeout", 3*time.Second, "Cleanup timeout")
 	gossipFanout := flag.Int("gossip-fanout", 3, "Gossip fanout")
 	enableSuspicion := flag.Bool("suspicion", true, "Enable suspicion mode")

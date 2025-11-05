@@ -92,8 +92,8 @@ func NewFileSystem(udpServer *network.UDPServer, nodeIDStr string, logger *logge
 		routingManager,
 		logger,
 		selfNodeID,
-		30*time.Second, // Scan interval: every 30 seconds
-		60*time.Second, // Time threshold: wait 60s after last append before merging
+		30*time.Second,  // Scan interval: every 30 seconds
+		300*time.Second, // Time threshold: wait 60s after last append before merging
 	)
 
 	fileSystem = &FileSystem{

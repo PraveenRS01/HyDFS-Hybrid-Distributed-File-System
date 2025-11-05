@@ -5,6 +5,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"hydfs/internal/logger"
@@ -49,26 +50,37 @@ func (mac *MultiAppendCoordinator) MultiAppend(
 	}
 
 	// 2. Print terminal message: List VMs being triggered
-	fmt.Printf("\n=== Triggering Concurrent Appends ===\n")
+	triggerStartTime := time.Now()
+	fmt.Printf("\n[%s] === Triggering Concurrent Appends ===\n", triggerStartTime.Format("15:04:05.000"))
+	fmt.Printf("Target HyDFS file: '%s'\n", hydfsFilename)
 	for i, vmAddr := range vmAddresses {
 		fmt.Printf("  %d. VM: %-25s  LocalFile: %s\n",
 			i+1, vmAddr, localFilenames[i])
 	}
-	fmt.Printf("Total: %d VMs triggered for concurrent appends to '%s'\n",
-		len(vmAddresses), hydfsFilename)
+	fmt.Printf("Total: %d VMs triggered for concurrent appends\n", len(vmAddresses))
 	fmt.Println("Note: Each VM will show its replication details separately")
 	fmt.Println()
 
 	// 3. Launch concurrent append triggers (fire-and-forget)
+	var wg sync.WaitGroup
 	for i := range vmAddresses {
+		wg.Add(1)
 		// Launch each trigger in a goroutine for true concurrency
-		go mac.triggerRemoteAppend(
-			vmAddresses[i],
-			hydfsFilename,
-			localFilenames[i])
+		go func(vmAddr, localFile string) {
+			defer wg.Done()
+			mac.triggerRemoteAppend(vmAddr, hydfsFilename, localFile)
+		}(vmAddresses[i], localFilenames[i])
 	}
 
-	// 4. Return immediately (don't wait for completion)
+	// Wait for all triggers to be sent (not for appends to complete)
+	wg.Wait()
+
+	// 4. Print completion summary
+	triggerEndTime := time.Now()
+	fmt.Printf("[%s] === All Triggers Sent ===\n", triggerEndTime.Format("15:04:05.000"))
+	fmt.Printf("All %d triggers sent in %v. Appends are executing asynchronously on target VMs.\n\n",
+		len(vmAddresses), triggerEndTime.Sub(triggerStartTime))
+
 	if mac.logger != nil {
 		mac.logger.Log("MULTIAPPEND_TRIGGERED", fmt.Sprintf(
 			"Triggered %d concurrent appends", len(vmAddresses)))
@@ -82,6 +94,10 @@ func (mac *MultiAppendCoordinator) triggerRemoteAppend(
 	vmAddress string,
 	hydfsFilename string,
 	localFilename string) {
+
+	sendTime := time.Now()
+	fmt.Printf("[%s] Sending trigger to VM %s for file %s\n",
+		sendTime.Format("15:04:05.000"), vmAddress, localFilename)
 
 	// Parse VM address (format: "IP:Port" or "IP")
 	ip, port, err := mac.parseVMAddress(vmAddress)
@@ -162,9 +178,11 @@ func NewMultiAppendHandler(fileSystem *FileSystem, logger *logger.Logger) *Multi
 
 // HandleTriggerAppend processes TRIGGER_APPEND request by calling existing AppendFile
 func (mah *MultiAppendHandler) HandleTriggerAppend(req TriggerAppendReq) TriggerAppendResp {
+	startTime := time.Now()
+
 	// Print terminal message: Request received
-	fmt.Printf("[%s] [REPLICA] Received TRIGGER_APPEND request: '%s' -> '%s'\n",
-		time.Now().Format("15:04:05.000"), req.LocalFilename, req.HyDFSFilename)
+	fmt.Printf("[%s] [TARGET VM] ▶ TRIGGER_APPEND received: '%s' -> '%s'\n",
+		startTime.Format("15:04:05.000"), req.LocalFilename, req.HyDFSFilename)
 
 	if mah.logger != nil {
 		mah.logger.Log("TRIGGER_APPEND_RECEIVED",
@@ -201,9 +219,11 @@ func (mah *MultiAppendHandler) HandleTriggerAppend(req TriggerAppendReq) Trigger
 				req.LocalFilename, len(data), req.HyDFSFilename))
 	}
 
-	// Print terminal message: Operation completed
-	fmt.Printf("[%s] [REPLICA] Successfully executed TRIGGER_APPEND: '%s' (%d bytes) -> '%s'\n",
-		time.Now().Format("15:04:05.000"), req.LocalFilename, len(data), req.HyDFSFilename)
+	// Print terminal message: Operation completed with timing
+	endTime := time.Now()
+	duration := endTime.Sub(startTime)
+	fmt.Printf("[%s] [TARGET VM] ■ TRIGGER_APPEND completed: '%s' (%d bytes) -> '%s' (took %v)\n",
+		endTime.Format("15:04:05.000"), req.LocalFilename, len(data), req.HyDFSFilename, duration)
 
 	return TriggerAppendResp{OK: true}
 }

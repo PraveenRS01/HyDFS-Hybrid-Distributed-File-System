@@ -6,3 +6,8 @@ test_10mb.txt
 append*.txt
 base_file.txt
 main.exe*
+kaggle.json
+.claude/
+.cursor/
+bin/
+claude.md

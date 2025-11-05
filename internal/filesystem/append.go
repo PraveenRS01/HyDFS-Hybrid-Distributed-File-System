@@ -2,6 +2,7 @@ package filesystem
 
 import (
 	"fmt"
+	"sync"
 	"time"
 
 	"hydfs/internal/logger"
@@ -119,6 +120,8 @@ func (ac *AppendCoordinator) getClientID() string {
 type AppendHandler struct {
 	localStore LocalStore
 	logger     *logger.Logger
+	// Per-file mutexes to protect read-modify-write sequences
+	fileMutexes sync.Map // fileID -> *sync.Mutex
 }
 
 // NewAppendHandler creates a new APPEND handler
@@ -129,11 +132,19 @@ func NewAppendHandler(localStore LocalStore, logger *logger.Logger) *AppendHandl
 	}
 }
 
+// getFileMutex returns a mutex for the given fileID, creating one if it doesn't exist
+func (ah *AppendHandler) getFileMutex(fileID string) *sync.Mutex {
+	mutexInterface, _ := ah.fileMutexes.LoadOrStore(fileID, &sync.Mutex{})
+	return mutexInterface.(*sync.Mutex)
+}
+
 // HandleAppendFile processes APPEND_FILE request
 func (ah *AppendHandler) HandleAppendFile(req AppendFileReq) AppendFileResp {
-	// Print terminal message: Request received
-	fmt.Printf("[%s] [REPLICA] Received APPEND request for '%s' (%d bytes)\n",
-		time.Now().Format("15:04:05.000"), req.FileID, len(req.Data))
+	startTime := time.Now()
+
+	// Print terminal message: Request received with ClientID
+	fmt.Printf("[%s] [REPLICA] ▶ START APPEND from client '%s' to '%s' (%d bytes)\n",
+		startTime.Format("15:04:05.000"), req.ClientID, req.FileID, len(req.Data))
 
 	// 1. Check if original file exists
 	if !ah.localStore.FileExists(req.FileID) {
@@ -151,6 +162,11 @@ func (ah *AppendHandler) HandleAppendFile(req AppendFileReq) AppendFileResp {
 		}
 		return AppendFileResp{OK: false, Err: err.Error()}
 	}
+
+	// Get per-file mutex for this file's metadata operations
+	mutex := ah.getFileMutex(req.FileID)
+	mutex.Lock() // Lock for entire read-modify-write sequence
+	defer mutex.Unlock()
 
 	// 3. Read current local metadata
 	var currentMeta FileMeta
@@ -202,9 +218,11 @@ func (ah *AppendHandler) HandleAppendFile(req AppendFileReq) AppendFileResp {
 		ah.logger.Log("APPEND_FILE_SUCCESS", fmt.Sprintf("Created append file %s (%d bytes, timestamp=%d) and updated metadata (total appends=%d, total length=%d)", req.AppendFilename, len(req.Data), req.Timestamp, len(currentMeta.Appends), currentMeta.Length))
 	}
 
-	// Print terminal message: Operation completed
-	fmt.Printf("[%s] [REPLICA] Successfully appended to '%s' (%d bytes, %d total appends)\n",
-		time.Now().Format("15:04:05.000"), req.FileID, len(req.Data), len(currentMeta.Appends))
+	// Print terminal message: Operation completed with timing
+	endTime := time.Now()
+	duration := endTime.Sub(startTime)
+	fmt.Printf("[%s] [REPLICA] ■ END APPEND from client '%s' to '%s' (%d bytes, %d total appends, took %v)\n",
+		endTime.Format("15:04:05.000"), req.ClientID, req.FileID, len(req.Data), len(currentMeta.Appends), duration)
 
 	return AppendFileResp{OK: true}
 }
