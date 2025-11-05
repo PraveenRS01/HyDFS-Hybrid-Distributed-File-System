@@ -128,10 +128,10 @@ func (mc *MergeCoordinator) MergeFile(filename string) error {
 
 	if !hasAnyAppendFiles {
 		if mc.logger != nil {
-			mc.logger.Log("MERGE_INFO", fmt.Sprintf("No append files exist on any replica - skipping reconstruction and going directly to cleanup"))
+			mc.logger.Log("MERGE_INFO", "No append files exist on any replica - skipping reconstruction and going directly to cleanup")
 		}
-		// Skip reconstruction and go directly to cleanup
-		err = mc.distributeCleanMetadata(filename, replicaAddrs)
+		// Skip reconstruction and go directly to cleanup (with no concurrent appends)
+		err = mc.distributeCleanMetadata(filename, replicaAddrs, []AppendEntry{})
 		if err != nil {
 			if mc.logger != nil {
 				mc.logger.Log("MERGE_ERROR", fmt.Sprintf("Failed to distribute clean metadata: %v", err))
@@ -169,8 +169,17 @@ func (mc *MergeCoordinator) MergeFile(filename string) error {
 		return err
 	}
 
-	// Step 9: Distribute clean metadata (empty appends) to ALL replicas
-	err = mc.distributeCleanMetadata(filename, replicaAddrs)
+	// Step 8.5: Detect concurrent appends that happened during merge
+	concurrentAppends := mc.detectConcurrentAppends(filename, sortedAppends, replicaAddrs)
+	if len(concurrentAppends) > 0 {
+		if mc.logger != nil {
+			mc.logger.Log("MERGE_CONCURRENT_APPENDS_DETECTED",
+				fmt.Sprintf("Detected %d concurrent append(s) during merge, preserving for next merge", len(concurrentAppends)))
+		}
+	}
+
+	// Step 9: Distribute clean metadata (with concurrent appends preserved)
+	err = mc.distributeCleanMetadata(filename, replicaAddrs, concurrentAppends)
 	if err != nil {
 		if mc.logger != nil {
 			mc.logger.Log("MERGE_ERROR", fmt.Sprintf("Failed to distribute clean metadata: %v", err))
@@ -406,13 +415,57 @@ func (mc *MergeCoordinator) waitForReconstructionCompletion(filename string, rep
 	return nil
 }
 
-// distributeCleanMetadata distributes clean metadata (empty appends) to ALL replicas
-func (mc *MergeCoordinator) distributeCleanMetadata(filename string, replicaAddrs []routing.Endpoint) error {
-	// Create clean metadata with empty appends
+// detectConcurrentAppends detects append entries that were added during the merge operation
+func (mc *MergeCoordinator) detectConcurrentAppends(filename string, originalAppends []AppendEntry, replicaAddrs []routing.Endpoint) []AppendEntry {
+	// Create a set of original append IDs for quick lookup
+	originalAppendIDs := make(map[string]bool)
+	for _, entry := range originalAppends {
+		originalAppendIDs[entry.AppendID] = true
+	}
+
+	// Collect current metadata from all replicas after reconstruction
+	concurrentAppendsMap := make(map[string]AppendEntry)
+
+	for _, endpoint := range replicaAddrs {
+		req := ReadMetaReq{FileID: filename}
+		resp := mc.rpcClient.SendReadMetaRPC(endpoint, req)
+		if resp.OK {
+			// Check each append in current metadata
+			for _, entry := range resp.Meta.Appends {
+				// If this append wasn't in the original merge set, it's concurrent
+				if !originalAppendIDs[entry.AppendID] {
+					concurrentAppendsMap[entry.AppendID] = entry
+					if mc.logger != nil {
+						mc.logger.Log("MERGE_CONCURRENT_APPEND_FOUND",
+							fmt.Sprintf("Found concurrent append: %s (timestamp=%d) on replica %s:%d",
+								entry.AppendID, entry.Timestamp, endpoint.IP, endpoint.Port))
+					}
+				}
+			}
+		}
+	}
+
+	// Convert map to sorted slice
+	var concurrentAppends []AppendEntry
+	for _, entry := range concurrentAppendsMap {
+		concurrentAppends = append(concurrentAppends, entry)
+	}
+
+	// Sort by timestamp to maintain ordering
+	sort.Slice(concurrentAppends, func(i, j int) bool {
+		return concurrentAppends[i].Timestamp < concurrentAppends[j].Timestamp
+	})
+
+	return concurrentAppends
+}
+
+// distributeCleanMetadata distributes clean metadata (with optional concurrent appends) to ALL replicas
+func (mc *MergeCoordinator) distributeCleanMetadata(filename string, replicaAddrs []routing.Endpoint, concurrentAppends []AppendEntry) error {
+	// Create clean metadata with concurrent appends preserved
 	cleanMeta := FileMeta{
 		FileID:       filename,
-		Length:       0,               // Will be updated by each replica
-		Appends:      []AppendEntry{}, // Empty append log
+		Length:       0,                 // Will be updated by each replica
+		Appends:      concurrentAppends, // Preserve concurrent appends for next merge
 		LastUpdateTS: time.Now().Unix(),
 	}
 
@@ -842,6 +895,10 @@ func (mh *MergeHandler) HandleTransferAppendFile(req TransferAppendFileReq) Tran
 
 // HandleMergeMetadata processes MERGE_METADATA request
 func (mh *MergeHandler) HandleMergeMetadata(req MergeMetadataReq) MergeMetadataResp {
+	// Print terminal message: Request received
+	fmt.Printf("[%s] [REPLICA] Received MERGE_METADATA request for '%s' (%d appends)\n",
+		time.Now().Format("15:04:05.000"), req.FileID, len(req.Meta.Appends))
+
 	if mh.logger != nil {
 		mh.logger.Log("TCP_MERGE_METADATA_REQUEST", fmt.Sprintf("Received MERGE_METADATA request for file %s (%d appends)",
 			req.FileID, len(req.Meta.Appends)))
@@ -869,11 +926,19 @@ func (mh *MergeHandler) HandleMergeMetadata(req MergeMetadataReq) MergeMetadataR
 		mh.logger.Log("MERGE_METADATA_SUCCESS", fmt.Sprintf("Updated metadata for %s (%d appends)", req.FileID, len(req.Meta.Appends)))
 	}
 
+	// Print terminal message: Operation completed
+	fmt.Printf("[%s] [REPLICA] Successfully updated MERGE metadata for '%s' (%d appends)\n",
+		time.Now().Format("15:04:05.000"), req.FileID, len(req.Meta.Appends))
+
 	return MergeMetadataResp{OK: true}
 }
 
 // HandleReconstructFile processes RECONSTRUCT_FILE request
 func (mh *MergeHandler) HandleReconstructFile(req ReconstructFileReq) ReconstructFileResp {
+	// Print terminal message: Request received
+	fmt.Printf("[%s] [REPLICA] Received RECONSTRUCT_FILE request for '%s'\n",
+		time.Now().Format("15:04:05.000"), req.FileID)
+
 	if mh.logger != nil {
 		mh.logger.Log("TCP_RECONSTRUCT_FILE_REQUEST", fmt.Sprintf("Received RECONSTRUCT_FILE request for file %s", req.FileID))
 	}
@@ -933,6 +998,10 @@ func (mh *MergeHandler) HandleReconstructFile(req ReconstructFileReq) Reconstruc
 		mh.logger.Log("RECONSTRUCT_SUCCESS", fmt.Sprintf("Successfully reconstructed file %s (%d bytes, %d appends processed)",
 			req.FileID, len(completeFile), len(localMeta.Appends)))
 	}
+
+	// Print terminal message: Operation completed
+	fmt.Printf("[%s] [REPLICA] Successfully reconstructed '%s' (%d bytes, %d appends processed)\n",
+		time.Now().Format("15:04:05.000"), req.FileID, len(completeFile), len(localMeta.Appends))
 
 	return ReconstructFileResp{OK: true}
 }

@@ -13,14 +13,16 @@ type AppendCoordinator struct {
 	routingManager *routing.RoutingManager
 	rpcClient      *RPCClient
 	logger         *logger.Logger
+	nodeAddress    string // IP:Port of this node for unique ClientID generation
 }
 
 // NewAppendCoordinator creates a new APPEND coordinator
-func NewAppendCoordinator(routingManager *routing.RoutingManager, rpcClient *RPCClient, logger *logger.Logger) *AppendCoordinator {
+func NewAppendCoordinator(routingManager *routing.RoutingManager, rpcClient *RPCClient, logger *logger.Logger, nodeAddress string) *AppendCoordinator {
 	return &AppendCoordinator{
 		routingManager: routingManager,
 		rpcClient:      rpcClient,
 		logger:         logger,
+		nodeAddress:    nodeAddress,
 	}
 }
 
@@ -62,11 +64,13 @@ func (ac *AppendCoordinator) AppendFile(filename string, data []byte) error {
 
 	acks := 0
 	quorum := ac.routingManager.GetQuorum()
+	successfulReplicas := []routing.Endpoint{} // Track successful replicas
 
 	for i, endpoint := range endpoints {
 		resp := ac.rpcClient.SendAppendFileRPC(endpoint, appendReq)
 		if resp.OK {
 			acks++
+			successfulReplicas = append(successfulReplicas, endpoint)
 			if ac.logger != nil {
 				ac.logger.Log("APPEND_REPLICA_SUCCESS", fmt.Sprintf("Replica %d (NodeID=%d) appended successfully to %s", i+1, endpoint.NodeID, appendFilename))
 			}
@@ -90,14 +94,25 @@ func (ac *AppendCoordinator) AppendFile(filename string, data []byte) error {
 		ac.logger.Log("APPEND_SUCCESS", fmt.Sprintf("Appended %d bytes to '%s' as '%s' (timestamp=%d) on %d/%d replicas", len(data), filename, appendFilename, appendTimestamp, acks, len(endpoints)))
 	}
 
+	// Print terminal message: List replicas where append was replicated
+	fmt.Printf("\n=== Append Replicated To ===\n")
+	for i, replica := range successfulReplicas {
+		fmt.Printf("  %d. NodeID: %-20d  Address: %s:%d\n",
+			i+1, replica.NodeID, replica.IP, replica.Port)
+	}
+	fmt.Printf("Total: %d/%d replicas\n\n", len(successfulReplicas), len(endpoints))
+
 	return nil
 }
 
 // getClientID returns the client ID for this node
+// Format: client_<IP>_<Port>_<Timestamp>
+// This ensures uniqueness even when multiple VMs append concurrently
 func (ac *AppendCoordinator) getClientID() string {
-	// Get self node ID from routing manager
-	// We'll use a simple approach for now - generate a unique client ID
-	return fmt.Sprintf("client_%d", time.Now().UnixNano())
+	// Include node address (IP:Port) to ensure uniqueness across VMs
+	// even when timestamps collide during concurrent multiappend
+	timestamp := time.Now().UnixNano()
+	return fmt.Sprintf("client_%s_%d", ac.nodeAddress, timestamp)
 }
 
 // AppendHandler handles incoming APPEND requests
@@ -116,6 +131,10 @@ func NewAppendHandler(localStore LocalStore, logger *logger.Logger) *AppendHandl
 
 // HandleAppendFile processes APPEND_FILE request
 func (ah *AppendHandler) HandleAppendFile(req AppendFileReq) AppendFileResp {
+	// Print terminal message: Request received
+	fmt.Printf("[%s] [REPLICA] Received APPEND request for '%s' (%d bytes)\n",
+		time.Now().Format("15:04:05.000"), req.FileID, len(req.Data))
+
 	// 1. Check if original file exists
 	if !ah.localStore.FileExists(req.FileID) {
 		if ah.logger != nil {
@@ -182,6 +201,10 @@ func (ah *AppendHandler) HandleAppendFile(req AppendFileReq) AppendFileResp {
 	if ah.logger != nil {
 		ah.logger.Log("APPEND_FILE_SUCCESS", fmt.Sprintf("Created append file %s (%d bytes, timestamp=%d) and updated metadata (total appends=%d, total length=%d)", req.AppendFilename, len(req.Data), req.Timestamp, len(currentMeta.Appends), currentMeta.Length))
 	}
+
+	// Print terminal message: Operation completed
+	fmt.Printf("[%s] [REPLICA] Successfully appended to '%s' (%d bytes, %d total appends)\n",
+		time.Now().Format("15:04:05.000"), req.FileID, len(req.Data), len(currentMeta.Appends))
 
 	return AppendFileResp{OK: true}
 }

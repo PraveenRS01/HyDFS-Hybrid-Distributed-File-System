@@ -8,6 +8,11 @@ import (
 	"hydfs/internal/routing"
 )
 
+// getTimestamp returns current timestamp in HH:MM:SS.mmm format
+func getTimestamp() string {
+	return time.Now().Format("15:04:05.000")
+}
+
 // CreateCoordinator handles CREATE operation initiation
 type CreateCoordinator struct {
 	routingManager *routing.RoutingManager
@@ -52,12 +57,14 @@ func (cc *CreateCoordinator) CreateFile(filename string, data []byte) error {
 
 	acks := 0
 	quorum := cc.routingManager.GetQuorum()
+	successfulReplicas := []routing.Endpoint{} // Track successful replicas
 
 	// Send requests to ALL replicas
 	for i, endpoint := range endpoints {
 		resp := cc.rpcClient.SendCreateFileRPC(endpoint, req)
 		if resp.OK {
 			acks++
+			successfulReplicas = append(successfulReplicas, endpoint)
 			if cc.logger != nil {
 				cc.logger.Log("CREATE_REPLICA_SUCCESS", fmt.Sprintf("Replica %d (NodeID=%d) created file successfully", i+1, endpoint.NodeID))
 			}
@@ -81,6 +88,14 @@ func (cc *CreateCoordinator) CreateFile(filename string, data []byte) error {
 		cc.logger.Log("CREATE_SUCCESS", fmt.Sprintf("Created file '%s' on %d/%d replicas (quorum: %d)", filename, acks, len(endpoints), quorum.W))
 	}
 
+	// Print terminal message: List replicas where file was created
+	fmt.Printf("\n=== File Replicated To ===\n")
+	for i, replica := range successfulReplicas {
+		fmt.Printf("  %d. NodeID: %-20d  Address: %s:%d\n",
+			i+1, replica.NodeID, replica.IP, replica.Port)
+	}
+	fmt.Printf("Total: %d/%d replicas\n\n", len(successfulReplicas), len(endpoints))
+
 	return nil
 }
 
@@ -100,6 +115,10 @@ func NewCreateHandler(localStore LocalStore, logger *logger.Logger) *CreateHandl
 
 // HandleCreateFile processes CREATE_FILE request
 func (ch *CreateHandler) HandleCreateFile(req CreateFileReq) CreateFileResp {
+	// Print terminal message: Request received
+	fmt.Printf("[%s] [REPLICA] Received CREATE request for '%s' (%d bytes)\n",
+		getTimestamp(), req.FileID, len(req.Data))
+
 	// 1. Check if file already exists
 	fileExists := ch.localStore.FileExists(req.FileID)
 	if ch.logger != nil {
@@ -141,6 +160,10 @@ func (ch *CreateHandler) HandleCreateFile(req CreateFileReq) CreateFileResp {
 	if ch.logger != nil {
 		ch.logger.Log("CREATE_FILE_SUCCESS", fmt.Sprintf("Stored file %s, size %d bytes", req.FileID, len(req.Data)))
 	}
+
+	// Print terminal message: Operation completed
+	fmt.Printf("[%s] [REPLICA] Successfully created '%s' (%d bytes)\n",
+		getTimestamp(), req.FileID, len(req.Data))
 
 	return CreateFileResp{OK: true}
 }

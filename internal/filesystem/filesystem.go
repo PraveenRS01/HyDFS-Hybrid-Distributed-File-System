@@ -18,6 +18,8 @@ type FileSystem struct {
 	getFromReplicaCoordinator *GetFromReplicaCoordinator
 	appendCoordinator         *AppendCoordinator
 	mergeCoordinator          *MergeCoordinator
+	multiAppendCoordinator    *MultiAppendCoordinator
+	lsCoordinator             *LsCoordinator
 	handler                   *FileSystemHandler
 	localStore                LocalStore
 	routingManager            *routing.RoutingManager
@@ -25,6 +27,7 @@ type FileSystem struct {
 	logger                    *logger.Logger
 	reReplicationService      *ReReplicationService
 	backgroundMergeService    *BackgroundMergeService
+	selfNodeID                routing.NodeID
 }
 
 // NewFileSystem creates a new filesystem instance
@@ -50,12 +53,17 @@ func NewFileSystem(udpServer *network.UDPServer, nodeIDStr string, logger *logge
 	// Create RPC client
 	rpcClient := NewRPCClient(tcpServer, logger)
 
+	// Create node address string for unique ClientID generation
+	nodeAddress := fmt.Sprintf("%s:%d", ip, parsedPort)
+
 	// Create coordinators
 	createCoordinator := NewCreateCoordinator(routingManager, rpcClient, logger)
 	getCoordinator := NewGetCoordinator(routingManager, rpcClient, localStore, logger)
 	getFromReplicaCoordinator := NewGetFromReplicaCoordinator(rpcClient, logger)
-	appendCoordinator := NewAppendCoordinator(routingManager, rpcClient, logger)
+	appendCoordinator := NewAppendCoordinator(routingManager, rpcClient, logger, nodeAddress)
 	mergeCoordinator := NewMergeCoordinator(routingManager, rpcClient, logger)
+	multiAppendCoordinator := NewMultiAppendCoordinator(rpcClient, logger)
+	lsCoordinator := NewLsCoordinator(routingManager, rpcClient, logger)
 
 	// Create handlers
 	createHandler := NewCreateHandler(localStore, logger)
@@ -64,8 +72,15 @@ func NewFileSystem(udpServer *network.UDPServer, nodeIDStr string, logger *logge
 	replicateHandler := NewReplicateHandler(localStore, logger)
 	mergeHandler := NewMergeHandler(localStore, logger)
 
+	// Note: fileSystem is needed for multiAppendHandler (to call AppendFile)
+	// We'll create it below with a forward reference
+	var fileSystem *FileSystem
+
+	// Create multiAppendHandler (needs fileSystem reference)
+	multiAppendHandler := NewMultiAppendHandler(nil, logger) // Will be set after filesystem creation
+
 	// Create unified handler
-	handler := NewFileSystemHandler(createHandler, getHandler, appendHandler, replicateHandler, mergeHandler, localStore, logger)
+	handler := NewFileSystemHandler(createHandler, getHandler, appendHandler, replicateHandler, mergeHandler, multiAppendHandler, localStore, logger)
 
 	// Create re-replication service
 	reReplicationService := NewReReplicationService(routingManager, rpcClient, localStore, logger, selfNodeID)
@@ -81,12 +96,14 @@ func NewFileSystem(udpServer *network.UDPServer, nodeIDStr string, logger *logge
 		60*time.Second, // Time threshold: wait 60s after last append before merging
 	)
 
-	return &FileSystem{
+	fileSystem = &FileSystem{
 		createCoordinator:         createCoordinator,
 		getCoordinator:            getCoordinator,
 		getFromReplicaCoordinator: getFromReplicaCoordinator,
 		appendCoordinator:         appendCoordinator,
 		mergeCoordinator:          mergeCoordinator,
+		multiAppendCoordinator:    multiAppendCoordinator,
+		lsCoordinator:             lsCoordinator,
 		handler:                   handler,
 		localStore:                localStore,
 		routingManager:            routingManager,
@@ -94,7 +111,13 @@ func NewFileSystem(udpServer *network.UDPServer, nodeIDStr string, logger *logge
 		logger:                    logger,
 		reReplicationService:      reReplicationService,
 		backgroundMergeService:    backgroundMergeService,
+		selfNodeID:                selfNodeID,
 	}
+
+	// Set the fileSystem reference in multiAppendHandler now that it's created
+	multiAppendHandler.fileSystem = fileSystem
+
+	return fileSystem
 }
 
 // SubscribeToMembershipChanges subscribes the filesystem to membership changes
@@ -189,6 +212,16 @@ func (fs *FileSystem) MergeFile(filename string) error {
 	return fs.mergeCoordinator.MergeFile(filename)
 }
 
+// MultiAppend triggers concurrent appends from multiple VMs to the same HyDFS file
+func (fs *FileSystem) MultiAppend(hydfsFilename string, vmAddresses []string, localFilenames []string) error {
+	return fs.multiAppendCoordinator.MultiAppend(hydfsFilename, vmAddresses, localFilenames)
+}
+
+// ListFileLocations initiates LS operation (list file replica locations)
+func (fs *FileSystem) ListFileLocations(filename string) (*FileLocationInfo, error) {
+	return fs.lsCoordinator.ListFileLocations(filename)
+}
+
 // HandleMessage processes incoming messages
 func (fs *FileSystem) HandleMessage(msg *network.Message, addr *net.UDPAddr) error {
 	return fs.handler.HandleMessage(msg, addr)
@@ -207,4 +240,38 @@ func (fs *FileSystem) GetStoragePath() string {
 // ListLocalFiles returns all files stored locally
 func (fs *FileSystem) ListLocalFiles() []string {
 	return fs.localStore.ListFiles()
+}
+
+// FileStoreInfo contains information about a single stored file
+type FileStoreInfo struct {
+	Filename string
+	FileID   uint64
+}
+
+// LocalStoreInfo contains complete local storage information
+type LocalStoreInfo struct {
+	SelfNodeID routing.NodeID
+	Files      []FileStoreInfo
+}
+
+// ListLocalStore returns information about files stored locally on this node
+func (fs *FileSystem) ListLocalStore() *LocalStoreInfo {
+	// Get all local files from HyDFS storage
+	filenames := fs.localStore.ListFiles()
+
+	// Create file info list
+	files := make([]FileStoreInfo, 0, len(filenames))
+	for _, filename := range filenames {
+		fileInfo := FileStoreInfo{
+			Filename: filename,
+			FileID:   routing.HashFile(filename),
+		}
+		files = append(files, fileInfo)
+	}
+
+	// Return complete local store info
+	return &LocalStoreInfo{
+		SelfNodeID: fs.selfNodeID,
+		Files:      files,
+	}
 }

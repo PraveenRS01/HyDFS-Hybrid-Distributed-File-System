@@ -574,94 +574,212 @@ Runs when Module 1 emits MembershipSnapshot:
 ## Background Service 2: MERGE
 
 ### Purpose
-Reconcile divergent replicas by ordering appends per-client.
+Reconcile divergent replicas by ordering appends per-client and ensuring all replicas converge to identical state.
 
-### Algorithm
+### Manual Merge (CLI-Triggered)
 
 ```
-Triggered by CLI or periodic timer:
+Triggered by CLI command: merge <filename>
 
 Input: filename
 
 1. Compute fileID = SHA1(filename)
 
-2. Get ring snapshot:
+2. Acquire file-level merge lock:
+   if activeMerges[fileID] == true:
+       return error("merge already in progress")
+   activeMerges[fileID] = true
+   defer: delete(activeMerges[fileID])
+
+3. Get ring snapshot:
    snap = Module1.GetSnapshot()
 
-3. Resolve intended replicas:
+4. Resolve intended replicas:
    _, replicaAddrs = Module2.ResolveReplicas(snap, fileID, N=3)
 
-4. Fetch metadata from all replicas:
+5. Fetch metadata from ALL replicas:
    metas = []
    for each addr in replicaAddrs:
        resp = SendReadMetaRPC(addr, fileID)
        if resp.OK:
            metas.append(resp.Meta)
 
-5. If len(metas) == 0:
+6. If len(metas) == 0:
        return error("no metadata found")
 
-6. Union all append entries by AppendID:
+7. Union all append entries by AppendID (removes duplicates):
    appendMap = map[AppendID → AppendEntry]
    for each meta in metas:
        for each entry in meta.Appends:
            appendMap[entry.AppendID] = entry
 
-7. Convert to slice and sort:
-   unionedAppends = values(appendMap)
-   
-   sort unionedAppends by:
-       Primary key: ClientID (ascending)
-       Secondary key: Counter (ascending)
-   
-   // This groups appends by client and orders within each client
+8. Convert to slice and sort by timestamp:
+   sortedAppends = values(appendMap)
+   sort sortedAppends by Timestamp (ascending)
 
-8. Fetch base file (original created file):
-   baseData = nil
+9. Create merged metadata and distribute to all replicas:
+   mergedMeta = FileMeta{
+       FileID: fileID,
+       Appends: sortedAppends,
+       Length: baseFileLength + sum(append lengths),
+       LastUpdateTS: now()
+   }
    for each addr in replicaAddrs:
-       resp = SendReadFileRPC(addr, fileID)
-       if resp.OK:
-           baseData = resp.Data
-           break
+       SendMergeMetadataRPC(addr, mergedMeta)
 
-9. Rebuild canonical file:
-   canonicalFile = baseData
-   
-   for each appendEntry in unionedAppends:
-       // Fetch append data (reconstruct from file range)
-       // For simplicity, rebuild entire file from scratch
-       for each addr in replicaAddrs:
-           // Read append portion if tracked separately
-           // OR just rebuild from full file reads
-   
-   // Simpler approach: read full files and extract appends
-   // based on offsets in metadata
-
-10. Push canonical file to all replicas:
+10. Collect append file inventory (which files exist on which replicas):
+    inventory = map[replicaID → map[appendFile → exists]]
     for each addr in replicaAddrs:
-        SendCreateFileRPC(addr, {fileID, canonicalFile})
+        for each append in sortedAppends:
+            resp = SendCheckAppendFileExistsRPC(addr, append.AppendFile)
+            inventory[addr][append.AppendFile] = resp.Exists
 
-11. Write reconciled metadata to all replicas:
-    reconciledMeta = FileMeta{
+11. Identify missing files per replica:
+    missingFiles = map[replicaID → list of missing append files]
+    for each replica, files in inventory:
+        for each appendFile, exists in files:
+            if not exists:
+                missingFiles[replica].append(appendFile)
+
+12. Transfer missing files between replicas (peer-to-peer):
+    for each destReplica, missingList in missingFiles:
+        for each missingFile in missingList:
+            // Find source replica that has the file
+            sourceReplica = findReplicaWithFile(missingFile, inventory)
+            // Transfer from source to destination
+            SendSendAppendFileToReplicaRPC(sourceReplica, {
+                appendFile: missingFile,
+                destAddr: destReplica
+            })
+
+13. Request all replicas to reconstruct complete files:
+    for each addr in replicaAddrs:
+        SendReconstructFileRPC(addr, fileID)
+        // Each replica:
+        //   - Reads base file
+        //   - Appends all append files in sorted order
+        //   - Writes complete file back
+        //   - Deletes individual append files
+
+14. Distribute clean metadata (empty append list):
+    cleanMeta = FileMeta{
         FileID: fileID,
-        Length: len(canonicalFile),
-        Appends: unionedAppends,
+        Appends: [],  // Empty after reconstruction
+        Length: totalLength,
         LastUpdateTS: now()
     }
-    
     for each addr in replicaAddrs:
-        SendWriteMetaRPC(addr, reconciledMeta)
+        SendMergeMetadataRPC(addr, cleanMeta)
 
-12. Print: "Merged {filename}: {len(canonicalFile)} bytes, {len(unionedAppends)} appends"
-13. Return success
+15. Print: "Successfully merged {filename}"
+16. Return success
+```
+
+### Automatic Background Merge (Periodic Service)
+
+```
+Runs on every node as background service:
+
+1. Start ticker (every 30 seconds):
+   ticker = time.NewTicker(30 * time.Second)
+
+2. On each tick:
+   scanAndMergeLocalFiles()
+
+3. Scan and merge logic:
+   a) Get current membership snapshot
+   b) List all local files
+   c) For each local file:
+      
+      i) Check if current node is PRIMARY replica:
+         replicaIDs, _ = Module2.ResolveReplicas(snap, fileID, N=3)
+         if len(replicaIDs) == 0 or replicaIDs[0] != selfNodeID:
+             continue  // Not primary, skip
+      
+      ii) Read local metadata:
+          meta = LocalStore.ReadMeta(fileID)
+      
+      iii) Check if file has pending appends:
+           if len(meta.Appends) == 0:
+               continue  // No appends, skip
+      
+      iv) Check time threshold (avoid merging recently updated files):
+          timeSinceUpdate = now() - meta.LastUpdateTS
+          if timeSinceUpdate < 60 seconds:
+              continue  // Too recent, skip
+      
+      v) Trigger merge (respects file-level lock):
+         err = MergeFile(fileID)
+         // If merge already in progress, will be skipped automatically
+
+4. File-level lock prevents concurrent merges:
+   - Manual merge acquires lock → auto-merge skips
+   - Auto-merge acquires lock → manual merge waits/fails
+   - Multiple files can merge simultaneously (different locks)
+
+5. Configuration:
+   - Scan interval: 30 seconds (how often to check)
+   - Time threshold: 60 seconds (min time since last update)
+```
+
+### Merge Coordination (Prevents Concurrent Merges)
+
+```
+MergeCoordinator maintains file-level locks:
+
+type MergeCoordinator struct {
+    activeMerges map[string]bool  // filename → isActive
+    mergeMutex   sync.Mutex       // Protects activeMerges
+}
+
+func MergeFile(filename string) error {
+    // Acquire lock
+    mc.mergeMutex.Lock()
+    if mc.activeMerges[filename] {
+        mc.mergeMutex.Unlock()
+        return error("merge already in progress")
+    }
+    mc.activeMerges[filename] = true
+    mc.mergeMutex.Unlock()
+    
+    // Release lock on completion
+    defer func() {
+        mc.mergeMutex.Lock()
+        delete(mc.activeMerges, filename)
+        mc.mergeMutex.Unlock()
+    }()
+    
+    // Execute 9-phase merge algorithm
+    // ...
+}
 ```
 
 ### Key: Per-Client Ordering
-Sorting by `(ClientID, Counter)` ensures:
-- All appends from Client A appear before all from Client B (if ClientID order)
-- Within Client A's appends, Counter ensures correct order
+Sorting by `Timestamp` ensures:
+- Appends are ordered by when they were issued
+- Per-client ordering is preserved (each client generates monotonic timestamps)
+- Deterministic ordering across all replicas
 
 This satisfies the **per-client append ordering** guarantee.
+
+### Merge Scenarios
+
+**Scenario 1: Manual Merge (User Command)**
+- User issues `merge food.txt`
+- Any node can initiate
+- Immediate execution
+- Blocks if auto-merge in progress
+
+**Scenario 2: Automatic Merge (Background Service)**
+- Triggered every 30s on primary replicas only
+- Only merges files with appends > 60s old
+- Skips if manual merge in progress
+- Runs continuously in background
+
+**Scenario 3: Concurrent Merge Prevention**
+- Manual merge starts → auto-merge skips (logs `MERGE_SKIPPED`)
+- Auto-merge starts → manual merge fails (returns error)
+- Different files can merge simultaneously
 
 ***
 
@@ -753,9 +871,17 @@ func (s *UnifiedServer) handleRequest(conn) {
 $ hydfs create localfile.txt remotefile.txt
 > Created remotefile.txt on replicas: [node1, node3, node5]
 
-# Get file
+# Get file (automatic routing, freshness selection)
 $ hydfs get remotefile.txt localcopy.txt
 > Retrieved remotefile.txt (1024 bytes)
+
+# Get file from specific replica (direct access, no routing)
+$ hydfs getfromreplica 172.22.156.10:5000 remotefile.txt localcopy.txt
+> Successfully retrieved 'remotefile.txt' from replica 172.22.156.10:5000 (1024 bytes)
+
+# Get file from replica (localhost testing with different ports)
+$ hydfs getfromreplica 127.0.0.1:5001 remotefile.txt localcopy.txt
+> Successfully retrieved 'remotefile.txt' from replica 127.0.0.1:5001 (1024 bytes)
 
 # Append to file
 $ hydfs append appenddata.txt remotefile.txt
@@ -777,9 +903,10 @@ $ hydfs liststore
 >   file1.txt (FileID: abc123)
 >   file2.txt (FileID: def456)
 
-# Merge file
+# Merge file (manual, immediate)
 $ hydfs merge remotefile.txt
 > Merged remotefile.txt: 2048 bytes, 5 appends
+# Note: Automatic background merge runs every 30s on primary replicas
 
 # List membership
 $ hydfs list_mem_ids
@@ -787,6 +914,79 @@ $ hydfs list_mem_ids
 > NodeID: 22222, Address: 10.0.0.2:5000, Status: ALIVE
 > NodeID: 33333, Address: 10.0.0.3:5000, Status: FAILED
 ```
+
+***
+
+## Operation 4: GET FROM REPLICA (Debug Tool)
+
+### Purpose
+Direct file retrieval from specific replica VM for debugging and verification, bypassing routing and quorum.
+
+### Initiator Logic
+
+```
+Input: vmAddress (IP:Port or IP), filename
+
+1. Parse VM address:
+   parts = split(vmAddress, ":")
+   if len(parts) == 1:
+       ip = parts[0]
+       port = 5000  // Default port
+   else if len(parts) == 2:
+       ip = parts[0]
+       port = atoi(parts[1])
+   else:
+       return error("invalid address format")
+
+2. Validate port range:
+   if port < 1 or port > 65535:
+       return error("port out of range")
+
+3. Create endpoint for target replica:
+   endpoint = Endpoint{
+       IP: ip,
+       Port: port,
+       NodeID: 0  // Not used for direct access
+   }
+
+4. Send GET_FILE RPC directly to this replica:
+   req = GetFileReq{FileID: filename}
+   resp = SendGetFileRPC(endpoint, req)
+
+5. If not resp.OK:
+       return error(resp.Err)
+
+6. Return resp.Data
+```
+
+### Handler Logic
+
+Same as normal GET operation handler - replica reconstructs file and returns it.
+
+### Key Differences from Standard GET
+
+| Aspect | Standard GET | GET FROM REPLICA |
+|--------|--------------|------------------|
+| Routing | Uses consistent hashing | Direct VM address |
+| Replicas | Contacts all N | Contacts 1 specified |
+| Quorum | R=2 required | None |
+| Selection | Highest LastUpdateTS | N/A (single replica) |
+| Use Case | Production | Debugging/verification |
+
+### Use Cases
+
+1. **Verify Replica Consistency**: Fetch same file from all replicas, compare locally
+2. **Debug Re-Replication**: Check if new node received replicated file
+3. **Inspect After Append**: Verify specific replica has append
+4. **Manual Verification**: Check file state on individual VMs
+
+### Network Compatibility
+
+Works with both:
+- **Localhost Testing**: `127.0.0.1:5001`, `127.0.0.1:5002`, etc.
+- **VM Deployment**: `172.22.156.10:5000`, `172.22.156.11:5000`, etc.
+
+The operation is network-agnostic and uses existing TCP/RPC infrastructure.
 
 ***
 

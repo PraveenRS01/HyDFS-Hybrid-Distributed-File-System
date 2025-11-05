@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"hydfs/internal/logger"
 	"hydfs/internal/routing"
@@ -114,6 +115,10 @@ func NewGetHandler(localStore LocalStore, logger *logger.Logger) *GetHandler {
 
 // HandleGetFile processes GET_FILE request
 func (gh *GetHandler) HandleGetFile(req GetFileReq) GetFileResp {
+	// Print terminal message: Request received
+	fmt.Printf("[%s] [REPLICA] Received GET request for '%s'\n",
+		time.Now().Format("15:04:05.000"), req.FileID)
+
 	// 1. Check if file exists
 	if !gh.localStore.FileExists(req.FileID) {
 		if gh.logger != nil {
@@ -153,6 +158,10 @@ func (gh *GetHandler) HandleGetFile(req GetFileReq) GetFileResp {
 		gh.logger.Log("GET_FILE_SUCCESS", fmt.Sprintf("Reconstructed file %s: original=%d bytes, final=%d bytes, appends=%d",
 			req.FileID, len(originalData), len(completeFile), len(meta.Appends)))
 	}
+
+	// Print terminal message: Operation completed
+	fmt.Printf("[%s] [REPLICA] Successfully retrieved '%s' (%d bytes, %d appends)\n",
+		time.Now().Format("15:04:05.000"), req.FileID, len(completeFile), len(meta.Appends))
 
 	return GetFileResp{
 		OK:           true,

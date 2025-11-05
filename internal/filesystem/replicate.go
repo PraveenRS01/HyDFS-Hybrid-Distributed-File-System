@@ -2,6 +2,7 @@ package filesystem
 
 import (
 	"fmt"
+	"time"
 
 	"hydfs/internal/logger"
 )
@@ -22,8 +23,12 @@ func NewReplicateHandler(localStore LocalStore, logger *logger.Logger) *Replicat
 
 // HandleReplicateFile processes REPLICATE_FILE request
 func (rh *ReplicateHandler) HandleReplicateFile(req ReplicateFileReq) ReplicateFileResp {
+	// Print terminal message: Request received
+	fmt.Printf("[%s] [REPLICA] Received REPLICATE request for '%s' (base=%d bytes, appends=%d files)\n",
+		time.Now().Format("15:04:05.000"), req.FileID, len(req.BaseFile), len(req.AppendFiles))
+
 	if rh.logger != nil {
-		rh.logger.Log("REPLICATE_FILE_START", fmt.Sprintf("Replicating file %s (base=%d bytes, appends=%d files)", 
+		rh.logger.Log("REPLICATE_FILE_START", fmt.Sprintf("Replicating file %s (base=%d bytes, appends=%d files)",
 			req.FileID, len(req.BaseFile), len(req.AppendFiles)))
 	}
 
@@ -57,9 +62,13 @@ func (rh *ReplicateHandler) HandleReplicateFile(req ReplicateFileReq) ReplicateF
 	}
 
 	if rh.logger != nil {
-		rh.logger.Log("REPLICATE_FILE_SUCCESS", fmt.Sprintf("Successfully replicated file %s (base=%d bytes, appends=%d files, meta length=%d)", 
+		rh.logger.Log("REPLICATE_FILE_SUCCESS", fmt.Sprintf("Successfully replicated file %s (base=%d bytes, appends=%d files, meta length=%d)",
 			req.FileID, len(req.BaseFile), len(req.AppendFiles), req.Meta.Length))
 	}
+
+	// Print terminal message: Operation completed
+	fmt.Printf("[%s] [REPLICA] Successfully replicated '%s' (base=%d bytes, appends=%d files)\n",
+		time.Now().Format("15:04:05.000"), req.FileID, len(req.BaseFile), len(req.AppendFiles))
 
 	return ReplicateFileResp{OK: true}
 }

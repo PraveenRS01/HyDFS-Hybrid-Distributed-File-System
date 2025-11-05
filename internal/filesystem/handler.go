@@ -11,25 +11,27 @@ import (
 
 // FileSystemHandler handles all filesystem-related messages
 type FileSystemHandler struct {
-	createHandler    *CreateHandler
-	getHandler       *GetHandler
-	appendHandler    *AppendHandler
-	replicateHandler *ReplicateHandler
-	mergeHandler     *MergeHandler
-	localStore       LocalStore
-	logger           *logger.Logger
+	createHandler      *CreateHandler
+	getHandler         *GetHandler
+	appendHandler      *AppendHandler
+	replicateHandler   *ReplicateHandler
+	mergeHandler       *MergeHandler
+	multiAppendHandler *MultiAppendHandler
+	localStore         LocalStore
+	logger             *logger.Logger
 }
 
 // NewFileSystemHandler creates a new filesystem handler
-func NewFileSystemHandler(createHandler *CreateHandler, getHandler *GetHandler, appendHandler *AppendHandler, replicateHandler *ReplicateHandler, mergeHandler *MergeHandler, localStore LocalStore, logger *logger.Logger) *FileSystemHandler {
+func NewFileSystemHandler(createHandler *CreateHandler, getHandler *GetHandler, appendHandler *AppendHandler, replicateHandler *ReplicateHandler, mergeHandler *MergeHandler, multiAppendHandler *MultiAppendHandler, localStore LocalStore, logger *logger.Logger) *FileSystemHandler {
 	return &FileSystemHandler{
-		createHandler:    createHandler,
-		getHandler:       getHandler,
-		appendHandler:    appendHandler,
-		replicateHandler: replicateHandler,
-		mergeHandler:     mergeHandler,
-		localStore:       localStore,
-		logger:           logger,
+		createHandler:      createHandler,
+		getHandler:         getHandler,
+		appendHandler:      appendHandler,
+		multiAppendHandler: multiAppendHandler,
+		replicateHandler:   replicateHandler,
+		mergeHandler:       mergeHandler,
+		localStore:         localStore,
+		logger:             logger,
 	}
 }
 
@@ -289,6 +291,19 @@ func (h *FileSystemHandler) HandleTCPConnection(conn net.Conn) {
 							h.logger.Log("TCP_CHECK_APPEND_FILE_EXISTS_REQUEST", fmt.Sprintf("Received CHECK_APPEND_FILE_EXISTS request for file %s", req.AppendFile))
 						}
 						resp = h.mergeHandler.HandleCheckAppendFileExists(req)
+					}
+				}
+			case "TRIGGER_APPEND":
+				// TRIGGER_APPEND request (for multiappend)
+				var req TriggerAppendReq
+				jsonBytes, err := json.Marshal(rawMessage)
+				if err == nil {
+					err = json.Unmarshal(jsonBytes, &req)
+					if err == nil {
+						if h.logger != nil {
+							h.logger.Log("TCP_TRIGGER_APPEND_REQUEST", fmt.Sprintf("Received TRIGGER_APPEND request: %s -> %s", req.LocalFilename, req.HyDFSFilename))
+						}
+						resp = h.multiAppendHandler.HandleTriggerAppend(req)
 					}
 				}
 			}
