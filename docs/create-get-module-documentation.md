@@ -2156,15 +2156,967 @@ Successfully merged file 'remote_file.txt'
 Successfully retrieved 'remote_file.txt' (10547104 bytes) -> 'localcopy.txt'
 ```
 
+## Background Merge Service Documentation
+
+### Overview
+
+The Background Merge Service implements **automatic periodic merging** of file versions across replicas to ensure eventual consistency without manual intervention. This service runs continuously on all nodes and automatically triggers merge operations for files with pending appends after a configurable time threshold.
+
+### Key Design Principles
+
+1. **Periodic Scanning**: Scans local files at regular intervals (default: 30 seconds)
+2. **Time-Based Triggering**: Only merges files that haven't been updated recently (default: 60 seconds threshold)
+3. **Primary-Only Triggering**: Only the primary replica triggers merge to avoid redundant operations
+4. **File-Level Locking**: Prevents concurrent merges on the same file
+5. **Non-Blocking**: Manual merges wait for auto-merges to complete
+
+### Architecture Overview
+
+```go
+type BackgroundMergeService struct {
+    mergeCoordinator   *MergeCoordinator
+    localStore         LocalStore
+    routingManager     *routing.RoutingManager
+    logger             *logger.Logger
+    selfNodeID         routing.NodeID
+    
+    mergeInterval      time.Duration  // Scan interval (e.g., 30s)
+    mergeTimeThreshold time.Duration  // Time since last update (e.g., 60s)
+    
+    isRunning          bool
+    stopChan           chan struct{}
+    ticker             *time.Ticker
+}
+```
+
+### Merge Coordination Mechanism
+
+The system uses a **file-level lock** within `MergeCoordinator` to prevent concurrent merges:
+
+```go
+type MergeCoordinator struct {
+    routingManager *routing.RoutingManager
+    rpcClient      *RPCClient
+    logger         *logger.Logger
+    
+    activeMerges   map[string]bool  // filename -> isActive
+    mergeMutex     sync.Mutex       // Protects activeMerges
+}
+```
+
+**Locking Algorithm**:
+1. Before starting merge: Acquire lock, check if merge already in progress
+2. If merge in progress: Skip and return error
+3. If no merge in progress: Mark as active, proceed with merge
+4. After merge completes/fails: Release lock by removing from activeMerges
+
+### Background Merge Algorithm
+
+#### Scan and Merge Loop
+
+```go
+func (bms *BackgroundMergeService) run() {
+    for {
+        select {
+        case <-bms.ticker.C:
+            bms.scanAndMergeLocalFiles()
+        case <-bms.stopChan:
+            return
+        }
+    }
+}
+```
+
+#### File Discovery and Filtering
+
+```go
+func (bms *BackgroundMergeService) scanAndMergeLocalFiles() {
+    // 1. Get current membership snapshot
+    snap := bms.routingManager.GetCurrentSnapshot()
+    
+    // 2. Discover all local files
+    localFiles := bms.localStore.ListFiles()
+    
+    // 3. For each file, check eligibility for merge
+    for _, fileID := range localFiles {
+        // 4. Check if current node is primary replica
+        replicaIDs, _ := bms.routingManager.GetReplicas(fileID)
+        if len(replicaIDs) == 0 || replicaIDs[0] != bms.selfNodeID {
+            continue  // Not primary, skip
+        }
+        
+        // 5. Read metadata to check for pending appends
+        meta, err := bms.localStore.ReadMeta(fileID)
+        if err != nil || len(meta.Appends) == 0 {
+            continue  // No appends, skip
+        }
+        
+        // 6. Check time threshold (avoid merging recently updated files)
+        timeSinceUpdate := time.Since(time.Unix(meta.LastUpdateTS, 0))
+        if timeSinceUpdate < bms.mergeTimeThreshold {
+            continue  // Too recent, skip
+        }
+        
+        // 7. Trigger merge (will respect file-level lock)
+        err = bms.mergeCoordinator.MergeFile(fileID)
+        // Log success/failure
+    }
+}
+```
+
+### Merge Lock Flow
+
+#### Manual Merge Flow
+
+```
+User issues: merge food.txt
+    ↓
+MergeCoordinator.MergeFile("food.txt")
+    ↓
+Acquire mergeMutex
+    ↓
+Check activeMerges["food.txt"]
+    ↓
+If active: Release mutex, return error "merge already in progress"
+    ↓
+If not active: Mark activeMerges["food.txt"] = true
+    ↓
+Release mutex
+    ↓
+Execute merge operation (9 phases)
+    ↓
+Acquire mutex, delete activeMerges["food.txt"], release mutex
+```
+
+#### Auto-Merge Flow
+
+```
+Background service ticker fires (every 30s)
+    ↓
+Scan local files
+    ↓
+For each eligible file (primary + appends + time threshold)
+    ↓
+MergeCoordinator.MergeFile(fileID)
+    ↓
+Acquire mergeMutex
+    ↓
+Check activeMerges[fileID]
+    ↓
+If active (manual merge running): Skip, log MERGE_SKIPPED
+    ↓
+If not active: Mark active, execute merge, release lock
+```
+
+### Configuration
+
+**In `filesystem.go`**:
+```go
+backgroundMergeService := NewBackgroundMergeService(
+    mergeCoordinator,
+    localStore,
+    routingManager,
+    logger,
+    selfNodeID,
+    30*time.Second,  // Scan interval: check every 30 seconds
+    60*time.Second,  // Time threshold: only merge if 60s since last update
+)
+```
+
+**Tunable Parameters**:
+- **Scan Interval**: How often to check local files (default: 30s)
+- **Time Threshold**: Minimum time since last update before merging (default: 60s)
+
+### Log Events
+
+**Background Merge Service Events**:
+- `BACKGROUND_MERGE_SCAN_START`: Started scanning local files
+- `BACKGROUND_MERGE_FILE_CHECK`: Checking file eligibility
+- `BACKGROUND_MERGE_NOT_PRIMARY`: Skipped (not primary replica)
+- `BACKGROUND_MERGE_NO_APPENDS`: Skipped (no pending appends)
+- `BACKGROUND_MERGE_TOO_RECENT`: Skipped (recently updated)
+- `BACKGROUND_MERGE_TRIGGERED`: Triggered merge for eligible file
+- `BACKGROUND_MERGE_SUCCESS`: Successfully merged file
+- `BACKGROUND_MERGE_FAILED`: Failed to merge file
+
+**Merge Coordination Events**:
+- `MERGE_SKIPPED`: Merge already in progress for file
+- `MERGE_LOCK_ACQUIRED`: Acquired merge lock for file
+- `MERGE_LOCK_RELEASED`: Released merge lock for file
+
+### Example Log Output
+
+```
+[20:51:00.000] [BACKGROUND_MERGE_SCAN_START] Scanning 5 local files for auto-merge
+[20:51:00.001] [BACKGROUND_MERGE_FILE_CHECK] Checking 'food1.txt' (primary: true, appends: 3, lastUpdate: 2024-01-01 20:49:30)
+[20:51:00.001] [BACKGROUND_MERGE_TRIGGERED] Triggering auto-merge for 'food1.txt' (90s since last update)
+[20:51:00.002] [MERGE_LOCK_ACQUIRED] Acquired merge lock for 'food1.txt'
+[20:51:00.010] [MERGE_START] Starting synchronized merge operation for file 'food1.txt'
+[20:51:00.450] [MERGE_SUCCESS] Successfully merged file 'food1.txt'
+[20:51:00.451] [MERGE_LOCK_RELEASED] Released merge lock for 'food1.txt'
+[20:51:00.451] [BACKGROUND_MERGE_SUCCESS] Auto-merged 'food1.txt' successfully
+```
+
+### Interaction with Manual Merge
+
+**Scenario 1: Manual merge while auto-merge is running**
+```
+[20:51:00.000] [BACKGROUND_MERGE_TRIGGERED] Auto-merge started for 'food1.txt'
+[20:51:00.001] [MERGE_LOCK_ACQUIRED] Acquired merge lock
+[20:51:00.100] [CLI_COMMAND] User issued merge command: food1.txt
+[20:51:00.101] [MERGE_SKIPPED] Merge already in progress for 'food1.txt', skipping
+[20:51:00.101] [MERGE_ERROR] Failed to merge: merge already in progress for file: food1.txt
+[20:51:00.500] [MERGE_SUCCESS] Auto-merge completed
+[20:51:00.501] [MERGE_LOCK_RELEASED] Released merge lock
+```
+
+**Scenario 2: Auto-merge while manual merge is running**
+```
+[20:51:00.000] [CLI_COMMAND] User issued merge command: food1.txt
+[20:51:00.001] [MERGE_LOCK_ACQUIRED] Acquired merge lock
+[20:51:00.030] [BACKGROUND_MERGE_SCAN_START] Background scan triggered
+[20:51:00.031] [BACKGROUND_MERGE_TRIGGERED] Found eligible file 'food1.txt'
+[20:51:00.032] [MERGE_SKIPPED] Merge already in progress for 'food1.txt', skipping
+[20:51:00.500] [MERGE_SUCCESS] Manual merge completed
+[20:51:00.501] [MERGE_LOCK_RELEASED] Released merge lock
+```
+
+### Performance Characteristics
+
+#### Scan Overhead
+- **Frequency**: Every 30 seconds per node
+- **Scope**: Only local files (not entire cluster)
+- **Cost**: O(N) where N = number of local files
+- **Optimization**: Early skip for non-primary replicas
+
+#### Merge Overhead
+- **Trigger**: Only for eligible files (primary + appends + time threshold)
+- **Frequency**: Depends on append activity
+- **Network**: Full 9-phase merge algorithm
+- **Typical**: 1-3 merges per hour per file under normal load
+
+#### Concurrency
+- **File-Level**: Multiple files can merge simultaneously
+- **Lock Granularity**: Per-file lock prevents conflicts
+- **Non-Blocking**: Lock acquisition is immediate (no waiting)
+
+### Testing Scenarios
+
+1. **Basic Auto-Merge**: Create file, append multiple times, wait 90s, verify auto-merge
+2. **Time Threshold**: Append, wait 30s, verify no merge; wait another 31s, verify merge
+3. **Primary-Only**: Verify only primary replica triggers merge
+4. **Concurrent Manual**: Issue manual merge during auto-merge, verify skipped
+5. **Concurrent Auto**: Verify auto-merge skips if manual merge in progress
+6. **Multiple Files**: Verify multiple files can auto-merge simultaneously
+
+### Integration with Existing Systems
+
+**Module 1 (Membership)**:
+- Uses routing manager's membership snapshot
+- No direct dependency on gossip module
+
+**Module 2 (Routing)**:
+- Calls `GetReplicas()` to determine primary replica
+- Uses consistent hashing for file placement
+
+**Module 3 (File Operations)**:
+- Reuses existing `MergeCoordinator` for merge execution
+- Leverages `LocalStore` for file discovery and metadata reading
+
+### Comparison: Manual vs Auto-Merge
+
+| Aspect | Manual Merge | Auto-Merge |
+|--------|--------------|------------|
+| **Trigger** | User command | Time-based automatic |
+| **Frequency** | On-demand | Every 30s scan |
+| **Scope** | Single file | All eligible files |
+| **Initiator** | Any node | Primary replica only |
+| **Time Threshold** | None | 60s since last update |
+| **Concurrency** | Respects lock | Respects lock |
+| **Use Case** | Immediate consistency | Eventual consistency |
+
+## Demo Operations Documentation
+
+### LS Operation
+
+**Purpose**: Lists all replicas currently storing a specific HyDFS file with NodeID, address, and FileID.
+
+**Usage**: `ls <HyDFSfilename>`
+
+**Example**: `ls food1.txt` shows which replicas (NodeID, Address) store the file and the file's FileID.
+
+### LISTSTORE Operation
+
+**Purpose**: Lists all HyDFS files stored on the local node with their FileIDs, and displays the node's own NodeID.
+
+**Usage**: `liststore`
+
+**Example**: `liststore` displays node's NodeID and all locally stored files with their FileIDs.
+
+### GETFROMREPLICA Operation
+
+**Purpose**: Directly retrieves a file from a specific replica VM by address, bypassing routing and quorum (useful for debugging).
+
+**Usage**: `getfromreplica <VMaddress> <HyDFSfilename> <localfilename>`
+
+**Example**: `getfromreplica 127.0.0.1:5001 food1.txt local_food1.txt` fetches the file directly from that replica.
+
+### LIST_MEM_IDS Operation
+
+**Purpose**: Lists all members in the membership list sorted by their NodeID on the ring, showing NodeID, State, IP:Port, Inc, and Heartbeat.
+
+**Usage**: `list_mem_ids`
+
+**Example**: `list_mem_ids` displays all members sorted by NodeID (ascending order).
+
+### MULTIAPPEND Operation
+
+**Purpose**: Triggers concurrent appends from multiple VMs to the same HyDFS file. Each target VM reads its local file and executes an independent append operation.
+
+**Usage**: `multiappend <HyDFSfilename> <VM1,VM2,...> <localfile1,localfile2,...>`
+
+**Example**: `multiappend food.txt 127.0.0.1:5001,127.0.0.1:5003,127.0.0.1:5005 append1.txt,append2.txt,append3.txt` triggers VM1, VM3, and VM5 to simultaneously append their local files to `food.txt`.
+
+## GET FROM REPLICA Operation (Detailed)
+
+### Overview
+
+The `getfromreplica` operation provides **direct replica access** for file retrieval, bypassing the standard consistent hashing routing and quorum mechanisms. This operation is primarily used for debugging, verification, and manual inspection of individual replica states.
+
+### Key Design Principles
+
+1. **Direct Access**: Connects directly to specified replica VM by IP:Port
+2. **No Routing**: Bypasses consistent hashing and replica resolution
+3. **No Quorum**: Single replica request, no quorum requirement
+4. **VM-Compatible**: Works with both localhost (different ports) and actual VMs (different IPs)
+5. **Debugging Tool**: Enables manual verification of replica consistency
+
+### Architecture Overview
+
+```go
+type GetFromReplicaCoordinator struct {
+    rpcClient *RPCClient
+    logger    *logger.Logger
+}
+```
+
+**Key Difference from Standard GET**:
+- **Standard GET**: Uses routing manager to find replicas, contacts all N replicas, selects freshest
+- **GET FROM REPLICA**: User specifies exact VM address, contacts only that replica
+
+### Algorithm Flow
+
+```go
+func (gfr *GetFromReplicaCoordinator) GetFromReplica(vmAddress string, filename string) ([]byte, error) {
+    // 1. Parse VM address (format: "IP:Port" or "IP")
+    ip, port, err := gfr.parseVMAddress(vmAddress)
+    
+    // 2. Create endpoint for target replica
+    endpoint := routing.Endpoint{
+        IP:     ip,
+        Port:   uint16(port),
+        NodeID: 0,  // Not used in direct access
+    }
+    
+    // 3. Send GET_FILE RPC directly to this replica
+    req := GetFileReq{FileID: filename}
+    resp := gfr.rpcClient.SendGetFileRPC(endpoint, req)
+    
+    // 4. Return file data or error
+    if !resp.OK {
+        return nil, fmt.Errorf("replica error: %s", resp.Err)
+    }
+    
+    return resp.Data, nil
+}
+```
+
+### Address Parsing
+
+Supports flexible address formats:
+
+```go
+func (gfr *GetFromReplicaCoordinator) parseVMAddress(vmAddress string) (string, int, error) {
+    parts := strings.Split(vmAddress, ":")
+    
+    if len(parts) == 1 {
+        // Only IP provided, assume default port 5000
+        return parts[0], 5000, nil
+    }
+    
+    if len(parts) == 2 {
+        // IP:Port provided
+        port, err := strconv.Atoi(parts[1])
+        if err != nil {
+            return "", 0, fmt.Errorf("invalid port: %v", err)
+        }
+        return parts[0], port, nil
+    }
+    
+    return "", 0, fmt.Errorf("invalid format (expected IP:Port or IP)")
+}
+```
+
+**Examples**:
+- `127.0.0.1:5001` → IP=127.0.0.1, Port=5001
+- `172.22.156.10` → IP=172.22.156.10, Port=5000 (default)
+- `10.0.0.5:6000` → IP=10.0.0.5, Port=6000
+
+### CLI Integration
+
+```bash
+> getfromreplica <VM_address> <remotefile> <localfile>
+```
+
+**Example Usage**:
+
+```bash
+# Localhost testing (5-node cluster with different ports)
+> getfromreplica 127.0.0.1:5001 food1.txt replica1_food1.txt
+Successfully retrieved 'food1.txt' from replica 127.0.0.1:5001 (10485835 bytes) -> 'replica1_food1.txt'
+
+> getfromreplica 127.0.0.1:5003 food1.txt replica3_food1.txt
+Successfully retrieved 'food1.txt' from replica 127.0.0.1:5003 (10485835 bytes) -> 'replica3_food1.txt'
+
+# VM testing (10 VMs with different IPs)
+> getfromreplica 172.22.156.10:5000 food1.txt vm1_food1.txt
+Successfully retrieved 'food1.txt' from replica 172.22.156.10:5000 (10485835 bytes) -> 'vm1_food1.txt'
+
+> getfromreplica 172.22.156.11 food2.txt vm2_food2.txt
+Successfully retrieved 'food2.txt' from replica 172.22.156.11 (1048576 bytes) -> 'vm2_food2.txt'
+```
+
+### Use Cases
+
+#### 1. Verify Replica Consistency
+
+**Scenario**: After merge operation, verify all replicas have identical files.
+
+```bash
+# Fetch from all 3 replicas
+> getfromreplica 127.0.0.1:5001 food1.txt replica1.txt
+> getfromreplica 127.0.0.1:5003 food1.txt replica3.txt
+> getfromreplica 127.0.0.1:5005 food1.txt replica5.txt
+
+# Compare files locally (outside HyDFS)
+$ diff replica1.txt replica3.txt
+$ diff replica1.txt replica5.txt
+# Should show no differences if consistent
+```
+
+#### 2. Inspect Replica After Append
+
+**Scenario**: Verify a specific replica received an append.
+
+```bash
+# Append to file
+> append space_1.txt food1.txt
+Successfully appended 'space_1.txt' (75 bytes) -> 'food1.txt'
+
+# Check specific replica that should have the append
+> getfromreplica 127.0.0.1:5003 food1.txt check_append.txt
+Successfully retrieved 'food1.txt' from replica 127.0.0.1:5003 (10485851 bytes) -> 'check_append.txt'
+
+# Verify size increased by 75 bytes
+```
+
+#### 3. Debug Re-Replication
+
+**Scenario**: After node joins, verify file was replicated to new node.
+
+```bash
+# Add new node (NodeID=5004)
+# Wait for re-replication
+
+# Check if new node has the file
+> getfromreplica 127.0.0.1:5004 food1.txt new_replica.txt
+Successfully retrieved 'food1.txt' from replica 127.0.0.1:5004 (10485835 bytes) -> 'new_replica.txt'
+```
+
+#### 4. Verify File Existence on Specific VM
+
+**Scenario**: Check if a specific VM has a file without triggering routing.
+
+```bash
+> getfromreplica 172.22.156.15 food3.txt check_file.txt
+Error getting 'food3.txt' from replica 172.22.156.15: file not found
+
+# This VM doesn't have the file (as expected if not in first-N replicas)
+```
+
+### Log Events
+
+**Coordinator (Requesting Node)**:
+- `GET_FROM_REPLICA_START`: Started direct fetch from replica
+- `GET_FROM_REPLICA_SUCCESS`: Successfully retrieved file from replica
+- `GET_FROM_REPLICA_FAILED`: Failed to retrieve file from replica
+- `GET_FROM_REPLICA_ERROR`: Error parsing VM address
+
+**Replica (Serving Node)**:
+- `GET_FILE_START`: Received GET_FILE request
+- `GET_FILE_SUCCESS`: Successfully sent file
+- `GET_FILE_NOT_FOUND`: File not found locally
+
+### Example Log Output
+
+**On Coordinator (127.0.0.1:5002)**:
+```
+[21:05:32.100] [CLI_COMMAND] User issued getfromreplica command: food1.txt from 127.0.0.1:5001 -> replica1.txt
+[21:05:32.101] [GET_FROM_REPLICA_START] Fetching 'food1.txt' directly from replica 127.0.0.1:5001
+[21:05:32.150] [GET_FROM_REPLICA_SUCCESS] Retrieved 'food1.txt' from replica 127.0.0.1:5001 (10485835 bytes, 3 appends)
+```
+
+**On Replica (127.0.0.1:5001)**:
+```
+[21:05:32.102] [TCP_GET_FILE_REQUEST] Received GET_FILE request for 'food1.txt'
+[21:05:32.103] [GET_FILE_START] Processing GET request for 'food1.txt'
+[21:05:32.145] [GET_FILE_SUCCESS] Successfully sent 'food1.txt' (10485835 bytes, 3 appends)
+```
+
+### Network Compatibility
+
+**Localhost Configuration (Testing)**:
+```
+Node1: 127.0.0.1:5001 (TCP: 6001)
+Node2: 127.0.0.1:5002 (TCP: 6002)
+Node3: 127.0.0.1:5003 (TCP: 6003)
+...
+
+Usage: getfromreplica 127.0.0.1:5001 file.txt output.txt
+```
+
+**VM Configuration (Production)**:
+```
+VM1: 172.22.156.10:5000 (TCP: 6000)
+VM2: 172.22.156.11:5000 (TCP: 6000)
+VM3: 172.22.156.12:5000 (TCP: 6000)
+...
+
+Usage: getfromreplica 172.22.156.10:5000 file.txt output.txt
+       getfromreplica 172.22.156.11 file.txt output.txt
+```
+
+**Key Point**: The operation is **network-agnostic** - it works identically with localhost testing and actual VM deployments.
+
+### Performance Characteristics
+
+#### Latency
+- **Single RPC**: Only one TCP request-response
+- **No Routing Overhead**: No consistent hashing computation
+- **No Quorum Wait**: Returns as soon as replica responds
+- **Typical**: 50-100ms for 10MB files
+
+#### Throughput
+- **Single Replica**: Only one replica sends data
+- **Network Bound**: Limited by network bandwidth
+- **No Amplification**: Only requested file transferred
+
+#### Scalability
+- **No Cluster Impact**: Doesn't affect other operations
+- **Direct Connection**: No coordinator overhead
+- **Isolated**: Each request is independent
+
+### Comparison: Standard GET vs GET FROM REPLICA
+
+| Aspect | Standard GET | GET FROM REPLICA |
+|--------|--------------|------------------|
+| **Routing** | Consistent hashing | Direct VM address |
+| **Replicas Contacted** | All N (typically 3) | 1 (specified) |
+| **Quorum** | R=2 required | None |
+| **Freshness Selection** | Highest LastUpdateTS | N/A |
+| **Use Case** | Production reads | Debugging/verification |
+| **Latency** | Max(replica responses) | Single replica response |
+| **Consistency** | Eventual (freshest) | Snapshot (single replica) |
+
+### Error Handling
+
+#### Invalid Address Format
+```
+> getfromreplica 127.0.0.1:999999 food1.txt output.txt
+Error: Failed to parse VM address '127.0.0.1:999999': port out of range: 999999
+```
+
+#### Replica Not Running
+```
+> getfromreplica 127.0.0.1:9999 food1.txt output.txt
+Error getting 'food1.txt' from replica 127.0.0.1:9999: connection failed
+```
+
+#### File Not Found on Replica
+```
+> getfromreplica 127.0.0.1:5002 nonexistent.txt output.txt
+Error getting 'nonexistent.txt' from replica 127.0.0.1:5002: file not found
+```
+
+### Integration with Existing Operations
+
+**Independent Operation**:
+- Does not interfere with CREATE, GET, APPEND, or MERGE
+- Does not trigger re-replication or background merge
+- Does not update metadata or LastUpdateTS
+- Purely read-only from coordinator perspective
+
+**Reuses Infrastructure**:
+- Uses existing `RPCClient.SendGetFileRPC()`
+- Uses existing `GetHandler.HandleGetFile()`
+- Uses same TCP communication layer
+- Uses same file reconstruction logic (base + appends)
+
+### Testing Workflow
+
+1. **Create File**:
+   ```bash
+   > create test.txt remote.txt
+   ```
+
+2. **Verify on All Replicas** (assuming 3 replicas: 5001, 5003, 5005):
+   ```bash
+   > getfromreplica 127.0.0.1:5001 remote.txt r1.txt
+   > getfromreplica 127.0.0.1:5003 remote.txt r3.txt
+   > getfromreplica 127.0.0.1:5005 remote.txt r5.txt
+   ```
+
+3. **Append to File**:
+   ```bash
+   > append append1.txt remote.txt
+   ```
+
+4. **Verify Append on Each Replica**:
+   ```bash
+   > getfromreplica 127.0.0.1:5001 remote.txt r1_after.txt
+   > getfromreplica 127.0.0.1:5003 remote.txt r3_after.txt
+   > getfromreplica 127.0.0.1:5005 remote.txt r5_after.txt
+   ```
+
+5. **Compare Files Locally**:
+   ```bash
+   $ diff r1_after.txt r3_after.txt
+   $ diff r1_after.txt r5_after.txt
+   ```
+
+## MULTIAPPEND Operation Documentation
+
+### Overview
+
+The MULTIAPPEND operation implements **concurrent multi-client appends** by triggering multiple VMs to simultaneously append their local files to the same HyDFS file. This operation is designed for testing and demonstrating per-client append ordering and eventual consistency guarantees in a distributed system.
+
+### Key Design Principles
+
+1. **Fire-and-Trigger**: Coordinator sends triggers and returns immediately (doesn't wait for completion)
+2. **Reuses Existing Append Logic**: Each target VM calls its own `AppendFile()` method
+3. **Best-Effort Delivery**: Failed VMs don't block other concurrent appends
+4. **True Concurrency**: All target VMs execute appends simultaneously
+5. **Independent Quorum**: Each VM's append enforces W=2 quorum independently
+
+### Architecture Overview
+
+```
+Coordinator VM (e.g., Node2)
+    |
+    |-- TRIGGER_APPEND RPC --> VM1 (127.0.0.1:5001)
+    |                            |
+    |                            |-- Read local append1.txt
+    |                            |-- Execute AppendFile(food.txt, data)
+    |                            |-- (VM1 coordinates with 3 replicas, W=2 quorum)
+    |
+    |-- TRIGGER_APPEND RPC --> VM3 (127.0.0.1:5003)
+    |                            |
+    |                            |-- Read local append2.txt
+    |                            |-- Execute AppendFile(food.txt, data)
+    |
+    |-- TRIGGER_APPEND RPC --> VM5 (127.0.0.1:5005)
+                                 |
+                                 |-- Read local append3.txt
+                                 |-- Execute AppendFile(food.txt, data)
+    
+[All triggers sent concurrently via goroutines, coordinator returns immediately]
+```
+
+### Core Components
+
+#### 1. MultiAppendCoordinator (`multiappend.go`)
+
+**Purpose**: Triggers concurrent appends from multiple VMs.
+
+**Key Method**:
+```go
+func (mac *MultiAppendCoordinator) MultiAppend(
+    hydfsFilename string,
+    vmAddresses []string,
+    localFilenames []string) error
+```
+
+**Algorithm**:
+1. Validate inputs (VM count must match file count)
+2. Launch goroutines for each VM to send TRIGGER_APPEND RPC
+3. Return immediately without waiting for completion
+4. Each goroutine logs success/failure independently
+
+#### 2. MultiAppendHandler (`multiappend.go`)
+
+**Purpose**: Handles TRIGGER_APPEND requests on target VMs.
+
+**Key Method**:
+```go
+func (mah *MultiAppendHandler) HandleTriggerAppend(req TriggerAppendReq) TriggerAppendResp
+```
+
+**Algorithm**:
+1. Receive TRIGGER_APPEND request with local filename and HyDFS filename
+2. Read local file from VM's filesystem using `os.ReadFile()`
+3. Call existing `fileSystem.AppendFile()` method (reuses entire append logic)
+4. Return success/failure response
+
+### Message Types
+
+```go
+// TRIGGER_APPEND request
+type TriggerAppendReq struct {
+    MessageType   string `json:"message_type"`   // "TRIGGER_APPEND"
+    LocalFilename string `json:"local_filename"` // Local file on target VM
+    HyDFSFilename string `json:"hydfs_filename"` // HyDFS file to append to
+}
+
+type TriggerAppendResp struct {
+    OK  bool   `json:"ok"`
+    Err string `json:"err,omitempty"`
+}
+```
+
+### CLI Integration
+
+```bash
+> multiappend <HyDFSfilename> <VM1,VM2,...> <localfile1,localfile2,...>
+```
+
+**Example Usage**:
+
+```bash
+# Setup: Create test files on each VM
+# On VM1 (5001): echo "Data from VM1" > append_vm1.txt
+# On VM3 (5003): echo "Data from VM3" > append_vm3.txt
+# On VM5 (5005): echo "Data from VM5" > append_vm5.txt
+
+# Create HyDFS file
+> create testfiles/test_10mb.txt food.txt
+
+# Trigger concurrent appends from any VM (e.g., Node2)
+> multiappend food.txt 127.0.0.1:5001,127.0.0.1:5003,127.0.0.1:5005 append_vm1.txt,append_vm3.txt,append_vm5.txt
+
+Triggered concurrent appends from 3 VMs to 'food.txt'
+Note: Appends are executing asynchronously on target VMs
+
+# Wait a moment, then verify with merge and get
+> merge food.txt
+> get food.txt retrieved_food.txt
+
+# Check that all 3 appends are present (order may vary by ClientID and timestamp)
+```
+
+### Per-Client Ordering Guarantee
+
+Each target VM generates its own **ClientID** and **timestamp** when calling `AppendFile()`:
+
+```go
+// In AppendCoordinator (called by each target VM)
+clientID := fmt.Sprintf("client_%d", time.Now().UnixNano())
+appendTimestamp := time.Now().UnixNano()
+```
+
+- **Within same VM**: Multiple successive appends from same VM maintain ordering by timestamp
+- **Across VMs**: No global ordering guarantee (eventual consistency)
+- **After Merge**: All appends are sorted by (ClientID, Timestamp) for deterministic reconstruction
+
+### Log Events
+
+**Coordinator (Triggering Node)**:
+- `MULTIAPPEND_START`: Starting multiappend operation
+- `MULTIAPPEND_TRIGGERED`: Sent all triggers
+- `MULTIAPPEND_TRIGGER_SUCCESS`: Successfully sent trigger to VM
+- `MULTIAPPEND_TRIGGER_FAILED`: Failed to send trigger to VM
+- `MULTIAPPEND_SUCCESS`: Operation completed (triggers sent)
+- `MULTIAPPEND_ERROR`: Error during multiappend
+
+**Target VMs**:
+- `TRIGGER_APPEND_RECEIVED`: Received trigger to append
+- `TRIGGER_APPEND_SUCCESS`: Successfully appended file
+- `TRIGGER_APPEND_FAILED`: Failed to append file
+- `TRIGGER_APPEND_READ_ERROR`: Failed to read local file
+
+**Example Log Output**:
+
+**On Coordinator (127.0.0.1:5002)**:
+```
+[20:15:30.100] [CLI_COMMAND] User issued multiappend command: 3 VMs -> food.txt
+[20:15:30.101] [MULTIAPPEND_START] Triggering concurrent appends from 3 VMs to 'food.txt'
+[20:15:30.102] [MULTIAPPEND_TRIGGERED] Triggered 3 concurrent appends
+[20:15:30.105] [MULTIAPPEND_TRIGGER_SUCCESS] Triggered append on 127.0.0.1:5001 (append_vm1.txt -> food.txt)
+[20:15:30.106] [MULTIAPPEND_TRIGGER_SUCCESS] Triggered append on 127.0.0.1:5003 (append_vm3.txt -> food.txt)
+[20:15:30.107] [MULTIAPPEND_TRIGGER_SUCCESS] Triggered append on 127.0.0.1:5005 (append_vm5.txt -> food.txt)
+```
+
+**On Target VM1 (127.0.0.1:5001)**:
+```
+[20:15:30.103] [TRIGGER_APPEND_RECEIVED] Received trigger to append 'append_vm1.txt' -> 'food.txt'
+[20:15:30.104] [APPEND_START] Appending to file 'food.txt' (ID=12345...) on 3 replicas
+[20:15:30.200] [APPEND_SUCCESS] Appended 75 bytes to 'food.txt'
+[20:15:30.201] [TRIGGER_APPEND_SUCCESS] Successfully appended append_vm1.txt (75 bytes) -> food.txt
+```
+
+### Use Cases
+
+#### 1. Concurrent Append Testing
+
+**Scenario**: Verify per-client ordering under concurrent load.
+
+```bash
+# Trigger 5 concurrent appends from different VMs
+> multiappend test.txt 127.0.0.1:5001,127.0.0.1:5002,127.0.0.1:5003,127.0.0.1:5004,127.0.0.1:5005 a1.txt,a2.txt,a3.txt,a4.txt,a5.txt
+
+# Merge and verify all appends are present
+> merge test.txt
+> get test.txt result.txt
+```
+
+#### 2. Eventual Consistency Demonstration
+
+**Scenario**: Show that system converges to consistent state after concurrent writes.
+
+```bash
+# Trigger concurrent appends
+> multiappend data.txt VM1,VM2,VM3 file1.txt,file2.txt,file3.txt
+
+# Check file on different replicas before merge
+> getfromreplica VM_replica1 data.txt pre_merge_r1.txt
+> getfromreplica VM_replica2 data.txt pre_merge_r2.txt
+# Files may differ (different append metadata)
+
+# Merge to ensure consistency
+> merge data.txt
+
+# Check file on different replicas after merge
+> getfromreplica VM_replica1 data.txt post_merge_r1.txt
+> getfromreplica VM_replica2 data.txt post_merge_r2.txt
+# Files should be identical
+```
+
+#### 3. Performance Testing
+
+**Scenario**: Test system throughput under concurrent writes.
+
+```bash
+# Trigger 10 concurrent appends (simulate high load)
+> multiappend large_file.txt <10 VM addresses> <10 local files>
+
+# Monitor logs for append latency and quorum success rates
+```
+
+### Error Handling
+
+#### Invalid Input
+```bash
+> multiappend test.txt 127.0.0.1:5001,127.0.0.1:5003 file1.txt
+Error triggering multiappend: VM count (2) must match file count (1)
+```
+
+#### Target VM Unreachable
+```
+[MULTIAPPEND_TRIGGER_FAILED] Failed to trigger append on 127.0.0.1:9999: connection failed
+```
+Other VMs continue execution (best-effort).
+
+#### Local File Not Found on Target VM
+```
+[TRIGGER_APPEND_READ_ERROR] Failed to read local file nonexistent.txt: no such file or directory
+[TRIGGER_APPEND_FAILED] Failed to append nonexistent.txt -> food.txt
+```
+
+### Performance Characteristics
+
+#### Latency
+- **Coordinator**: ~1-5ms to send all triggers (fire-and-forget)
+- **Target VM**: Full append latency (~50-200ms depending on quorum response time)
+- **No Blocking**: Coordinator doesn't wait for target VMs
+
+#### Throughput
+- **Parallel Execution**: All target VMs execute appends simultaneously
+- **Network Bound**: Limited by network bandwidth and replica I/O
+- **No Centralized Bottleneck**: Each VM coordinates independently
+
+#### Scalability
+- **VM Count**: Can trigger appends from N VMs simultaneously
+- **File Size**: Limited by append file sizes (loaded into memory)
+- **Concurrent Operations**: Multiple multiappend commands can run in parallel
+
+### Comparison: Single Append vs MultiAppend
+
+| Aspect | Single Append | MultiAppend |
+|--------|---------------|-------------|
+| **Trigger Source** | Single VM | Multiple VMs |
+| **Coordination** | One coordinator | N coordinators (one per VM) |
+| **ClientID** | Single ClientID | N different ClientIDs |
+| **Ordering** | Sequential (if from same VM) | Concurrent (eventual consistency) |
+| **Use Case** | Normal operation | Testing/demonstration |
+| **Latency** | Single append latency | Max(all append latencies) |
+
+### Integration with Existing Operations
+
+**Compatible Operations**:
+- **MERGE**: Reconciles concurrent appends from multiappend
+- **GET**: Retrieves file with all appends (sorted by ClientID, Timestamp)
+- **APPEND**: Can be mixed with multiappend (all use same append logic)
+
+**Reused Components**:
+- `AppendCoordinator.AppendFile()` - Core append logic
+- `AppendHandler.HandleAppendFile()` - Replica-side append handling
+- RPC infrastructure (TCP connections, JSON encoding)
+- Metadata management (AppendEntry tracking)
+
+### Testing Workflow
+
+1. **Create File**:
+   ```bash
+   > create test.txt base.txt
+   ```
+
+2. **Prepare Local Files on Each VM**:
+   - VM1: `append1.txt` with "Append from VM1"
+   - VM3: `append3.txt` with "Append from VM3"
+   - VM5: `append5.txt` with "Append from VM5"
+
+3. **Trigger MultiAppend**:
+   ```bash
+   > multiappend base.txt 127.0.0.1:5001,127.0.0.1:5003,127.0.0.1:5005 append1.txt,append3.txt,append5.txt
+   ```
+
+4. **Verify Logs**:
+   - Check coordinator logs for MULTIAPPEND_TRIGGERED
+   - Check each target VM logs for TRIGGER_APPEND_SUCCESS
+   - Check replica logs for APPEND_FILE_SUCCESS
+
+5. **Merge and Retrieve**:
+   ```bash
+   > merge base.txt
+   > get base.txt result.txt
+   ```
+
+6. **Validate Content**:
+   - Verify all 3 appends are present in `result.txt`
+   - Verify ordering (should be sorted by ClientID, then Timestamp)
+
 ## Future Enhancements
 
 ### Planned Features
 
-1. **MERGE Operation**: Merge append logs across replicas for convergence
+1. **MERGE Operation**: Merge append logs across replicas for convergence ✅ 
 2. **DELETE Operation**: Implement file deletion
-3. **Replication**: Handle replica failures and re-replication ✅ **COMPLETED**
+3. **Replication**: Handle replica failures and re-replication ✅ 
 4. **Versioning**: Track file versions and history
-5. **Background Merge**: Automatic periodic merging of append logs
+5. **Background Merge**: Automatic periodic merging of append logs ✅ 
+6. **Direct Replica Access**: Debug tool for manual replica inspection ✅ 
+7. **LS Operation**: List file replica locations ✅
+8. **LISTSTORE Operation**: List local node's stored files ✅
+9. **LIST_MEM_IDS Operation**: List membership sorted by NodeID ✅ 
 
 ### Architecture Improvements
 
@@ -2176,4 +3128,4 @@ Successfully retrieved 'remote_file.txt' (10547104 bytes) -> 'localcopy.txt'
 
 ---
 
-This documentation provides a complete understanding of both CREATE and GET module implementations, enabling developers and LLMs to understand, maintain, and extend the system effectively.
+This documentation provides a complete understanding of all file operations including CREATE, GET, APPEND, MERGE (manual and automatic), RE-REPLICATION, and demo operations (LS, LISTSTORE, GET FROM REPLICA, LIST_MEM_IDS), enabling developers and LLMs to understand, maintain, and extend the system effectively.

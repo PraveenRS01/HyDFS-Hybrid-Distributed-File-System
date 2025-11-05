@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -25,8 +26,8 @@ func main() {
 
 	// Gossip configuration
 	gossipInterval := flag.Duration("gossip-interval", 500*time.Millisecond, "Gossip interval")
-	failTimeout := flag.Duration("fail-timeout", 2*time.Second, "Failure timeout")
-	suspectTimeout := flag.Duration("suspect-timeout", 1*time.Second, "Suspect timeout")
+	failTimeout := flag.Duration("fail-timeout", 4*time.Second, "Failure timeout")
+	suspectTimeout := flag.Duration("suspect-timeout", 2*time.Second, "Suspect timeout")
 	cleanupTimeout := flag.Duration("cleanup-timeout", 3*time.Second, "Cleanup timeout")
 	gossipFanout := flag.Int("gossip-fanout", 3, "Gossip fanout")
 	enableSuspicion := flag.Bool("suspicion", true, "Enable suspicion mode")
@@ -112,7 +113,21 @@ func main() {
 	defer fileSystem.Stop()
 
 	fmt.Println("HyDFS node initialized successfully!")
-	fmt.Println("Commands: join | list_mem | list_self | leave | quit | create <localfile> <remotefile> | get <remotefile> <localfile> | append <localfile> <remotefile>")
+	fmt.Println("\n=== Available Commands ===")
+	fmt.Println("\nMembership commands:")
+	fmt.Println("  join | list_mem | list_self | leave | quit")
+	fmt.Println("\nHyDFS operations:")
+	fmt.Println("  1) create <localfilename> <HyDFSfilename>")
+	fmt.Println("  2) get <HyDFSfilename> <localfilename>")
+	fmt.Println("  3) append <localfilename> <HyDFSfilename>")
+	fmt.Println("  4) merge <HyDFSfilename>")
+	fmt.Println("\nDemo operations:")
+	fmt.Println("  - ls <HyDFSfilename>")
+	fmt.Println("  - liststore")
+	fmt.Println("  - getfromreplica <VMaddress> <HyDFSfilename> <localfilename>")
+	fmt.Println("  - list_mem_ids")
+	fmt.Println("  - multiappend <HyDFSfilename> <VM1,VM2,...> <localfile1,localfile2,...>")
+	fmt.Println()
 
 	// Start CLI
 	runCLI(membershipList, gossipNode, fileSystem, *introducerHost, *introducerPort, *isIntroducer, loggerInstance)
@@ -160,47 +175,107 @@ func runCLI(membershipList *membership.MembershipList, gossipNode *membership.Go
 			handleLeave(gossipNode, loggerInstance)
 		case "create":
 			if len(parts) < 3 {
-				fmt.Println("Usage: create <localfile> <remotefile>")
+				fmt.Println("Usage: create <localfilename> <HyDFSfilename>")
 				continue
 			}
-			localFile := parts[1]
-			remoteFile := parts[2]
-			loggerInstance.Log("CLI_COMMAND", fmt.Sprintf("User issued create command: %s -> %s", localFile, remoteFile))
-			handleCreate(fileSystem, localFile, remoteFile, loggerInstance)
+			localFilename := parts[1]
+			hydfsFilename := parts[2]
+			loggerInstance.Log("CLI_COMMAND", fmt.Sprintf("User issued create command: %s -> %s", localFilename, hydfsFilename))
+			handleCreate(fileSystem, localFilename, hydfsFilename, loggerInstance)
 		case "get":
 			if len(parts) < 3 {
-				fmt.Println("Usage: get <remotefile> <localfile>")
+				fmt.Println("Usage: get <HyDFSfilename> <localfilename>")
 				continue
 			}
-			remoteFile := parts[1]
-			localFile := parts[2]
-			loggerInstance.Log("CLI_COMMAND", fmt.Sprintf("User issued get command: %s -> %s", remoteFile, localFile))
-			handleGet(fileSystem, remoteFile, localFile, loggerInstance)
+			hydfsFilename := parts[1]
+			localFilename := parts[2]
+			loggerInstance.Log("CLI_COMMAND", fmt.Sprintf("User issued get command: %s -> %s", hydfsFilename, localFilename))
+			handleGet(fileSystem, hydfsFilename, localFilename, loggerInstance)
 		case "append":
 			if len(parts) < 3 {
-				fmt.Println("Usage: append <localfile> <remotefile>")
+				fmt.Println("Usage: append <localfilename> <HyDFSfilename>")
 				continue
 			}
-			localFile := parts[1]
-			remoteFile := parts[2]
-			loggerInstance.Log("CLI_COMMAND", fmt.Sprintf("User issued append command: %s -> %s", localFile, remoteFile))
-			handleAppend(fileSystem, localFile, remoteFile, loggerInstance)
+			localFilename := parts[1]
+			hydfsFilename := parts[2]
+			loggerInstance.Log("CLI_COMMAND", fmt.Sprintf("User issued append command: %s -> %s", localFilename, hydfsFilename))
+			handleAppend(fileSystem, localFilename, hydfsFilename, loggerInstance)
 		case "merge":
 			if len(parts) < 2 {
-				fmt.Println("Usage: merge <remotefile>")
+				fmt.Println("Usage: merge <HyDFSfilename>")
 				continue
 			}
-			remoteFile := parts[1]
-			loggerInstance.Log("CLI_COMMAND", fmt.Sprintf("User issued merge command: %s", remoteFile))
-			handleMerge(fileSystem, remoteFile, loggerInstance)
+			hydfsFilename := parts[1]
+			loggerInstance.Log("CLI_COMMAND", fmt.Sprintf("User issued merge command: %s", hydfsFilename))
+			handleMerge(fileSystem, hydfsFilename, loggerInstance)
+		case "getfromreplica":
+			if len(parts) < 4 {
+				fmt.Println("Usage: getfromreplica <VMaddress> <HyDFSfilename> <localfilename>")
+				fmt.Println("Example: getfromreplica 127.0.0.1:5001 food1.txt local_food1.txt")
+				fmt.Println("Example: getfromreplica 172.22.156.10:5000 food1.txt local_food1.txt")
+				continue
+			}
+			vmAddress := parts[1]
+			hydfsFilename := parts[2]
+			localFilename := parts[3]
+			loggerInstance.Log("CLI_COMMAND", fmt.Sprintf("User issued getfromreplica command: %s from %s -> %s", hydfsFilename, vmAddress, localFilename))
+			handleGetFromReplica(fileSystem, vmAddress, hydfsFilename, localFilename, loggerInstance)
+		case "ls":
+			if len(parts) < 2 {
+				fmt.Println("Usage: ls <HyDFSfilename>")
+				continue
+			}
+			hydfsFilename := parts[1]
+			loggerInstance.Log("CLI_COMMAND", fmt.Sprintf("User issued ls command: %s", hydfsFilename))
+			handleLs(fileSystem, hydfsFilename, loggerInstance)
+		case "liststore":
+			loggerInstance.Log("CLI_COMMAND", "User issued liststore command")
+			handleListStore(fileSystem, loggerInstance)
+		case "list_mem_ids":
+			loggerInstance.Log("CLI_COMMAND", "User issued list_mem_ids command")
+			listMembershipWithIDs(membershipList)
+		case "multiappend":
+			if len(parts) < 4 {
+				fmt.Println("Usage: multiappend <HyDFSfilename> <VM1,VM2,...> <localfile1,localfile2,...>")
+				fmt.Println("Example: multiappend food.txt 127.0.0.1:5001,127.0.0.1:5003 file1.txt,file2.txt")
+				continue
+			}
+
+			hydfsFilename := parts[1]
+			vmAddressesStr := parts[2]
+			localFilenamesStr := parts[3]
+
+			// Parse comma-separated lists
+			vmAddresses := strings.Split(vmAddressesStr, ",")
+			localFilenames := strings.Split(localFilenamesStr, ",")
+
+			loggerInstance.Log("CLI_COMMAND",
+				fmt.Sprintf("User issued multiappend command: %d VMs -> %s",
+					len(vmAddresses), hydfsFilename))
+
+			handleMultiAppend(fileSystem, hydfsFilename, vmAddresses, localFilenames, loggerInstance)
 		case "quit":
 			loggerInstance.Log("CLI_COMMAND", "User issued quit command")
 			fmt.Println("Exiting...")
 			return
 		default:
 			loggerInstance.Log("CLI_ERROR", fmt.Sprintf("Unknown command: %s", command))
-			fmt.Printf("Unknown command: %s\n", command)
-			fmt.Println("Available commands: join | list_mem | list_self | leave | quit | create <localfile> <remotefile> | get <remotefile> <localfile> | append <localfile> <remotefile>")
+			fmt.Printf("Unknown command: %s\n\n", command)
+			fmt.Println("=== Available Commands ===")
+			fmt.Println("\nMembership commands:")
+			fmt.Println("  join | list_mem | list_self | leave | quit")
+			fmt.Println("\nHyDFS operations:")
+			fmt.Println("  1) create <localfilename> <HyDFSfilename>")
+			fmt.Println("  2) get <HyDFSfilename> <localfilename>")
+			fmt.Println("  3) append <localfilename> <HyDFSfilename>")
+			fmt.Println("  4) merge <HyDFSfilename>")
+			fmt.Println("\nDemo operations:")
+			fmt.Println("  - ls <HyDFSfilename>")
+			fmt.Println("  - liststore")
+			fmt.Println("  - getfromreplica <VMaddress> <HyDFSfilename> <localfilename>")
+			fmt.Println("  - list_mem_ids")
+			fmt.Println("  - multiappend <HyDFSfilename> <VM1,VM2,...> <localfile1,localfile2,...>")
+			fmt.Println()
 		}
 	}
 }
@@ -261,6 +336,66 @@ func listMembership(membershipList *membership.MembershipList) {
 	}
 }
 
+// MemberWithNodeID holds member info with computed NodeID for sorting
+type MemberWithNodeID struct {
+	NodeID    uint64
+	State     string
+	IPPort    string
+	Inc       int64
+	Heartbeat int64
+}
+
+func listMembershipWithIDs(membershipList *membership.MembershipList) {
+	members := membershipList.GetAllMembers()
+	if len(members) == 0 {
+		fmt.Println("(no members)")
+		return
+	}
+
+	// Collect all members with computed NodeIDs
+	var memberList []MemberWithNodeID
+	for idStr, m := range members {
+		// Parse the string ID to get components
+		ip, port, timestamp, err := membership.ParseNodeIDString(idStr)
+		if err != nil {
+			// Add invalid entries without sorting
+			memberList = append(memberList, MemberWithNodeID{
+				NodeID:    0,
+				State:     m.State,
+				IPPort:    idStr,
+				Inc:       m.Inc,
+				Heartbeat: m.Heartbeat,
+			})
+			continue
+		}
+
+		// Compute NodeID hash
+		nodeID := membership.ComputeNodeID(ip, port, timestamp)
+
+		memberList = append(memberList, MemberWithNodeID{
+			NodeID:    nodeID,
+			State:     m.State,
+			IPPort:    fmt.Sprintf("%s:%d", ip, port),
+			Inc:       m.Inc,
+			Heartbeat: m.Heartbeat,
+		})
+	}
+
+	// Sort by NodeID
+	sort.Slice(memberList, func(i, j int) bool {
+		return memberList[i].NodeID < memberList[j].NodeID
+	})
+
+	// Display sorted list
+	fmt.Printf("%-20s %-12s %-25s %-8s %-6s\n", "NodeID", "State", "IP:Port", "Inc", "HB")
+	fmt.Println(strings.Repeat("-", 75))
+
+	for _, m := range memberList {
+		fmt.Printf("%-20d %-12s %-25s %-8d %-6d\n",
+			m.NodeID, m.State, m.IPPort, m.Inc, m.Heartbeat)
+	}
+}
+
 func handleLeave(gossipNode *membership.GossipNode, loggerInstance *logger.Logger) {
 	fmt.Println("Initiating graceful leave...")
 	loggerInstance.Log("LEAVE_INITIATED", "Initiating graceful leave")
@@ -275,77 +410,181 @@ func handleLeave(gossipNode *membership.GossipNode, loggerInstance *logger.Logge
 	loggerInstance.Log("LEAVE_SUCCESS", "Leave initiated successfully")
 }
 
-func handleCreate(fileSystem *filesystem.FileSystem, localFile string, remoteFile string, loggerInstance *logger.Logger) {
+func handleCreate(fileSystem *filesystem.FileSystem, localFilename string, hydfsFilename string, loggerInstance *logger.Logger) {
 	// Read local file
-	data, err := os.ReadFile(localFile)
+	data, err := os.ReadFile(localFilename)
 	if err != nil {
-		fmt.Printf("Error reading local file '%s': %v\n", localFile, err)
-		loggerInstance.Log("CREATE_ERROR", fmt.Sprintf("Failed to read local file %s: %v", localFile, err))
+		fmt.Printf("Error reading local file '%s': %v\n", localFilename, err)
+		loggerInstance.Log("CREATE_ERROR", fmt.Sprintf("Failed to read local file %s: %v", localFilename, err))
 		return
 	}
 
-	// Create remote file
-	err = fileSystem.CreateFile(remoteFile, data)
+	// Create HyDFS file
+	err = fileSystem.CreateFile(hydfsFilename, data)
 	if err != nil {
-		fmt.Printf("Error creating remote file '%s': %v\n", remoteFile, err)
-		loggerInstance.Log("CREATE_ERROR", fmt.Sprintf("Failed to create remote file %s: %v", remoteFile, err))
+		fmt.Printf("Error creating HyDFS file '%s': %v\n", hydfsFilename, err)
+		loggerInstance.Log("CREATE_ERROR", fmt.Sprintf("Failed to create HyDFS file %s: %v", hydfsFilename, err))
 	} else {
-		fmt.Printf("Successfully created '%s' (%d bytes)\n", remoteFile, len(data))
-		loggerInstance.Log("CREATE_SUCCESS", fmt.Sprintf("Successfully created %s (%d bytes)", remoteFile, len(data)))
+		fmt.Printf("Successfully created '%s' (%d bytes)\n", hydfsFilename, len(data))
+		loggerInstance.Log("CREATE_SUCCESS", fmt.Sprintf("Successfully created %s (%d bytes)", hydfsFilename, len(data)))
 	}
 }
 
-func handleGet(fileSystem *filesystem.FileSystem, remoteFile string, localFile string, loggerInstance *logger.Logger) {
-	// Get remote file
-	data, err := fileSystem.GetFile(remoteFile)
+func handleGet(fileSystem *filesystem.FileSystem, hydfsFilename string, localFilename string, loggerInstance *logger.Logger) {
+	// Get HyDFS file
+	data, err := fileSystem.GetFile(hydfsFilename)
 	if err != nil {
-		fmt.Printf("Error getting remote file '%s': %v\n", remoteFile, err)
-		loggerInstance.Log("GET_ERROR", fmt.Sprintf("Failed to get remote file %s: %v", remoteFile, err))
+		fmt.Printf("Error getting HyDFS file '%s': %v\n", hydfsFilename, err)
+		loggerInstance.Log("GET_ERROR", fmt.Sprintf("Failed to get HyDFS file %s: %v", hydfsFilename, err))
 		return
 	}
 
 	// Write to local file
-	err = os.WriteFile(localFile, data, 0644)
+	err = os.WriteFile(localFilename, data, 0644)
 	if err != nil {
-		fmt.Printf("Error writing to local file '%s': %v\n", localFile, err)
-		loggerInstance.Log("GET_ERROR", fmt.Sprintf("Failed to write to local file %s: %v", localFile, err))
+		fmt.Printf("Error writing to local file '%s': %v\n", localFilename, err)
+		loggerInstance.Log("GET_ERROR", fmt.Sprintf("Failed to write to local file %s: %v", localFilename, err))
 		return
 	}
 
-	fmt.Printf("Successfully retrieved '%s' (%d bytes) -> '%s'\n", remoteFile, len(data), localFile)
-	loggerInstance.Log("GET_SUCCESS", fmt.Sprintf("Successfully retrieved %s (%d bytes) -> %s", remoteFile, len(data), localFile))
+	fmt.Printf("Successfully retrieved '%s' (%d bytes) -> '%s'\n", hydfsFilename, len(data), localFilename)
+	loggerInstance.Log("GET_SUCCESS", fmt.Sprintf("Successfully retrieved %s (%d bytes) -> %s", hydfsFilename, len(data), localFilename))
 }
 
-func handleAppend(fileSystem *filesystem.FileSystem, localFile string, remoteFile string, loggerInstance *logger.Logger) {
+func handleAppend(fileSystem *filesystem.FileSystem, localFilename string, hydfsFilename string, loggerInstance *logger.Logger) {
 	// Read local file
-	data, err := os.ReadFile(localFile)
+	data, err := os.ReadFile(localFilename)
 	if err != nil {
-		fmt.Printf("Error reading local file '%s': %v\n", localFile, err)
-		loggerInstance.Log("APPEND_ERROR", fmt.Sprintf("Failed to read local file %s: %v", localFile, err))
+		fmt.Printf("Error reading local file '%s': %v\n", localFilename, err)
+		loggerInstance.Log("APPEND_ERROR", fmt.Sprintf("Failed to read local file %s: %v", localFilename, err))
 		return
 	}
 
-	// Append to remote file
-	err = fileSystem.AppendFile(remoteFile, data)
+	// Append to HyDFS file
+	err = fileSystem.AppendFile(hydfsFilename, data)
 	if err != nil {
-		fmt.Printf("Error appending to remote file '%s': %v\n", remoteFile, err)
-		loggerInstance.Log("APPEND_ERROR", fmt.Sprintf("Failed to append to remote file %s: %v", remoteFile, err))
+		fmt.Printf("Error appending to HyDFS file '%s': %v\n", hydfsFilename, err)
+		loggerInstance.Log("APPEND_ERROR", fmt.Sprintf("Failed to append to HyDFS file %s: %v", hydfsFilename, err))
 		return
 	}
 
-	fmt.Printf("Successfully appended '%s' (%d bytes) -> '%s'\n", localFile, len(data), remoteFile)
-	loggerInstance.Log("APPEND_SUCCESS", fmt.Sprintf("Successfully appended %s (%d bytes) -> %s", localFile, len(data), remoteFile))
+	fmt.Printf("Successfully appended '%s' (%d bytes) -> '%s'\n", localFilename, len(data), hydfsFilename)
+	loggerInstance.Log("APPEND_SUCCESS", fmt.Sprintf("Successfully appended %s (%d bytes) -> %s", localFilename, len(data), hydfsFilename))
 }
 
-func handleMerge(fileSystem *filesystem.FileSystem, remoteFile string, loggerInstance *logger.Logger) {
-	// Merge remote file
-	err := fileSystem.MergeFile(remoteFile)
+func handleMerge(fileSystem *filesystem.FileSystem, hydfsFilename string, loggerInstance *logger.Logger) {
+	// Merge HyDFS file
+	err := fileSystem.MergeFile(hydfsFilename)
 	if err != nil {
-		fmt.Printf("Error merging remote file '%s': %v\n", remoteFile, err)
-		loggerInstance.Log("MERGE_ERROR", fmt.Sprintf("Failed to merge remote file %s: %v", remoteFile, err))
+		fmt.Printf("Error merging HyDFS file '%s': %v\n", hydfsFilename, err)
+		loggerInstance.Log("MERGE_ERROR", fmt.Sprintf("Failed to merge HyDFS file %s: %v", hydfsFilename, err))
 		return
 	}
 
-	fmt.Printf("Successfully merged '%s'\n", remoteFile)
-	loggerInstance.Log("MERGE_SUCCESS", fmt.Sprintf("Successfully merged %s", remoteFile))
+	fmt.Printf("Successfully merged '%s'\n", hydfsFilename)
+	loggerInstance.Log("MERGE_SUCCESS", fmt.Sprintf("Successfully merged %s", hydfsFilename))
+}
+
+func handleGetFromReplica(fileSystem *filesystem.FileSystem, vmAddress string, hydfsFilename string, localFilename string, loggerInstance *logger.Logger) {
+	// Get file directly from specified replica
+	data, err := fileSystem.GetFileFromReplica(vmAddress, hydfsFilename)
+	if err != nil {
+		fmt.Printf("Error getting '%s' from replica %s: %v\n", hydfsFilename, vmAddress, err)
+		loggerInstance.Log("GET_FROM_REPLICA_ERROR", fmt.Sprintf("Failed to get %s from replica %s: %v", hydfsFilename, vmAddress, err))
+		return
+	}
+
+	// Write to local file
+	err = os.WriteFile(localFilename, data, 0644)
+	if err != nil {
+		fmt.Printf("Error writing to local file '%s': %v\n", localFilename, err)
+		loggerInstance.Log("GET_FROM_REPLICA_ERROR", fmt.Sprintf("Failed to write to local file %s: %v", localFilename, err))
+		return
+	}
+
+	fmt.Printf("Successfully retrieved '%s' from replica %s (%d bytes) -> '%s'\n", hydfsFilename, vmAddress, len(data), localFilename)
+	loggerInstance.Log("GET_FROM_REPLICA_SUCCESS", fmt.Sprintf("Successfully retrieved %s from replica %s (%d bytes) -> %s", hydfsFilename, vmAddress, len(data), localFilename))
+}
+
+func handleLs(fileSystem *filesystem.FileSystem, hydfsFilename string, loggerInstance *logger.Logger) {
+	// List file locations
+	locationInfo, err := fileSystem.ListFileLocations(hydfsFilename)
+	if err != nil {
+		fmt.Printf("Error listing locations for '%s': %v\n", hydfsFilename, err)
+		loggerInstance.Log("LS_ERROR", fmt.Sprintf("Failed to list locations for %s: %v", hydfsFilename, err))
+		return
+	}
+
+	// Display file information
+	fmt.Printf("\nFile: %s\n", locationInfo.Filename)
+	fmt.Printf("FileID: %d\n\n", locationInfo.FileID)
+
+	// Only display replicas that actually have the file
+	if len(locationInfo.StoredReplicas) == 0 {
+		fmt.Println("File not found on any replica")
+		loggerInstance.Log("LS_NO_REPLICAS", fmt.Sprintf("File %s not found on any replica", hydfsFilename))
+		return
+	}
+
+	fmt.Println("Replicas storing this file:")
+	for _, replica := range locationInfo.StoredReplicas {
+		fmt.Printf("  NodeID: %-20d  Address: %s:%d\n",
+			replica.NodeID, replica.IP, replica.Port)
+	}
+
+	fmt.Printf("\nSummary: %d/%d replicas have the file\n",
+		len(locationInfo.StoredReplicas), len(locationInfo.IntendedReplicas))
+
+	loggerInstance.Log("LS_SUCCESS", fmt.Sprintf("Listed locations for %s: %d/%d replicas have the file",
+		hydfsFilename, len(locationInfo.StoredReplicas), len(locationInfo.IntendedReplicas)))
+}
+
+func handleListStore(fileSystem *filesystem.FileSystem, loggerInstance *logger.Logger) {
+	// Get local store information
+	storeInfo := fileSystem.ListLocalStore()
+
+	// Display node information
+	fmt.Printf("\nNode Information:\n")
+	fmt.Printf("  NodeID: %d\n\n", storeInfo.SelfNodeID)
+
+	// Display files
+	if len(storeInfo.Files) == 0 {
+		fmt.Println("Files stored on this node:")
+		fmt.Println("  (no files stored)")
+		loggerInstance.Log("LISTSTORE_SUCCESS", "Listed local store: 0 files")
+		return
+	}
+
+	fmt.Println("Files stored on this node:")
+	for i, file := range storeInfo.Files {
+		fmt.Printf("  %d. %-30s  FileID: %d\n", i+1, file.Filename, file.FileID)
+	}
+
+	fmt.Printf("\nTotal: %d file(s) stored locally\n", len(storeInfo.Files))
+	loggerInstance.Log("LISTSTORE_SUCCESS", fmt.Sprintf("Listed local store: %d files", len(storeInfo.Files)))
+}
+
+func handleMultiAppend(
+	fileSystem *filesystem.FileSystem,
+	hydfsFilename string,
+	vmAddresses []string,
+	localFilenames []string,
+	loggerInstance *logger.Logger) {
+
+	// Trigger multiappend
+	err := fileSystem.MultiAppend(hydfsFilename, vmAddresses, localFilenames)
+	if err != nil {
+		fmt.Printf("Error triggering multiappend: %v\n", err)
+		loggerInstance.Log("MULTIAPPEND_ERROR",
+			fmt.Sprintf("Failed to trigger multiappend: %v", err))
+		return
+	}
+
+	fmt.Printf("Triggered concurrent appends from %d VMs to '%s'\n",
+		len(vmAddresses), hydfsFilename)
+	fmt.Println("Note: Appends are executing asynchronously on target VMs")
+
+	loggerInstance.Log("MULTIAPPEND_SUCCESS",
+		fmt.Sprintf("Triggered %d concurrent appends to %s",
+			len(vmAddresses), hydfsFilename))
 }

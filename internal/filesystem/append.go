@@ -2,6 +2,7 @@ package filesystem
 
 import (
 	"fmt"
+	"sync"
 	"time"
 
 	"hydfs/internal/logger"
@@ -13,14 +14,16 @@ type AppendCoordinator struct {
 	routingManager *routing.RoutingManager
 	rpcClient      *RPCClient
 	logger         *logger.Logger
+	nodeAddress    string // IP:Port of this node for unique ClientID generation
 }
 
 // NewAppendCoordinator creates a new APPEND coordinator
-func NewAppendCoordinator(routingManager *routing.RoutingManager, rpcClient *RPCClient, logger *logger.Logger) *AppendCoordinator {
+func NewAppendCoordinator(routingManager *routing.RoutingManager, rpcClient *RPCClient, logger *logger.Logger, nodeAddress string) *AppendCoordinator {
 	return &AppendCoordinator{
 		routingManager: routingManager,
 		rpcClient:      rpcClient,
 		logger:         logger,
+		nodeAddress:    nodeAddress,
 	}
 }
 
@@ -62,11 +65,13 @@ func (ac *AppendCoordinator) AppendFile(filename string, data []byte) error {
 
 	acks := 0
 	quorum := ac.routingManager.GetQuorum()
+	successfulReplicas := []routing.Endpoint{} // Track successful replicas
 
 	for i, endpoint := range endpoints {
 		resp := ac.rpcClient.SendAppendFileRPC(endpoint, appendReq)
 		if resp.OK {
 			acks++
+			successfulReplicas = append(successfulReplicas, endpoint)
 			if ac.logger != nil {
 				ac.logger.Log("APPEND_REPLICA_SUCCESS", fmt.Sprintf("Replica %d (NodeID=%d) appended successfully to %s", i+1, endpoint.NodeID, appendFilename))
 			}
@@ -90,20 +95,33 @@ func (ac *AppendCoordinator) AppendFile(filename string, data []byte) error {
 		ac.logger.Log("APPEND_SUCCESS", fmt.Sprintf("Appended %d bytes to '%s' as '%s' (timestamp=%d) on %d/%d replicas", len(data), filename, appendFilename, appendTimestamp, acks, len(endpoints)))
 	}
 
+	// Print terminal message: List replicas where append was replicated
+	fmt.Printf("\n=== Append Replicated To ===\n")
+	for i, replica := range successfulReplicas {
+		fmt.Printf("  %d. NodeID: %-20d  Address: %s:%d\n",
+			i+1, replica.NodeID, replica.IP, replica.Port)
+	}
+	fmt.Printf("Total: %d/%d replicas\n\n", len(successfulReplicas), len(endpoints))
+
 	return nil
 }
 
 // getClientID returns the client ID for this node
+// Format: client_<IP>_<Port>_<Timestamp>
+// This ensures uniqueness even when multiple VMs append concurrently
 func (ac *AppendCoordinator) getClientID() string {
-	// Get self node ID from routing manager
-	// We'll use a simple approach for now - generate a unique client ID
-	return fmt.Sprintf("client_%d", time.Now().UnixNano())
+	// Include node address (IP:Port) to ensure uniqueness across VMs
+	// even when timestamps collide during concurrent multiappend
+	timestamp := time.Now().UnixNano()
+	return fmt.Sprintf("client_%s_%d", ac.nodeAddress, timestamp)
 }
 
 // AppendHandler handles incoming APPEND requests
 type AppendHandler struct {
 	localStore LocalStore
 	logger     *logger.Logger
+	// Per-file mutexes to protect read-modify-write sequences
+	fileMutexes sync.Map // fileID -> *sync.Mutex
 }
 
 // NewAppendHandler creates a new APPEND handler
@@ -114,8 +132,20 @@ func NewAppendHandler(localStore LocalStore, logger *logger.Logger) *AppendHandl
 	}
 }
 
+// getFileMutex returns a mutex for the given fileID, creating one if it doesn't exist
+func (ah *AppendHandler) getFileMutex(fileID string) *sync.Mutex {
+	mutexInterface, _ := ah.fileMutexes.LoadOrStore(fileID, &sync.Mutex{})
+	return mutexInterface.(*sync.Mutex)
+}
+
 // HandleAppendFile processes APPEND_FILE request
 func (ah *AppendHandler) HandleAppendFile(req AppendFileReq) AppendFileResp {
+	startTime := time.Now()
+
+	// Print terminal message: Request received with ClientID
+	fmt.Printf("[%s] [REPLICA] ▶ START APPEND from client '%s' to '%s' (%d bytes)\n",
+		startTime.Format("15:04:05.000"), req.ClientID, req.FileID, len(req.Data))
+
 	// 1. Check if original file exists
 	if !ah.localStore.FileExists(req.FileID) {
 		if ah.logger != nil {
@@ -132,6 +162,11 @@ func (ah *AppendHandler) HandleAppendFile(req AppendFileReq) AppendFileResp {
 		}
 		return AppendFileResp{OK: false, Err: err.Error()}
 	}
+
+	// Get per-file mutex for this file's metadata operations
+	mutex := ah.getFileMutex(req.FileID)
+	mutex.Lock() // Lock for entire read-modify-write sequence
+	defer mutex.Unlock()
 
 	// 3. Read current local metadata
 	var currentMeta FileMeta
@@ -182,6 +217,12 @@ func (ah *AppendHandler) HandleAppendFile(req AppendFileReq) AppendFileResp {
 	if ah.logger != nil {
 		ah.logger.Log("APPEND_FILE_SUCCESS", fmt.Sprintf("Created append file %s (%d bytes, timestamp=%d) and updated metadata (total appends=%d, total length=%d)", req.AppendFilename, len(req.Data), req.Timestamp, len(currentMeta.Appends), currentMeta.Length))
 	}
+
+	// Print terminal message: Operation completed with timing
+	endTime := time.Now()
+	duration := endTime.Sub(startTime)
+	fmt.Printf("[%s] [REPLICA] ■ END APPEND from client '%s' to '%s' (%d bytes, %d total appends, took %v)\n",
+		endTime.Format("15:04:05.000"), req.ClientID, req.FileID, len(req.Data), len(currentMeta.Appends), duration)
 
 	return AppendFileResp{OK: true}
 }

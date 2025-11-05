@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"hydfs/internal/logger"
 	"hydfs/internal/membership"
@@ -37,6 +38,8 @@ type LocalStore interface {
 type DiskStore struct {
 	baseDir string
 	logger  *logger.Logger
+	// Per-file mutexes to protect metadata read/write operations
+	metaMutexes sync.Map // fileID -> *sync.RWMutex
 }
 
 // NewDiskStore creates a new disk-based store
@@ -101,8 +104,18 @@ func (ds *DiskStore) FileExists(fileID string) bool {
 	return err == nil
 }
 
+// getMetaMutex returns a RWMutex for the given fileID, creating one if it doesn't exist
+func (ds *DiskStore) getMetaMutex(fileID string) *sync.RWMutex {
+	mutexInterface, _ := ds.metaMutexes.LoadOrStore(fileID, &sync.RWMutex{})
+	return mutexInterface.(*sync.RWMutex)
+}
+
 // WriteMeta writes metadata to disk
 func (ds *DiskStore) WriteMeta(fileID string, meta FileMeta) error {
+	mutex := ds.getMetaMutex(fileID)
+	mutex.Lock() // Exclusive lock for write
+	defer mutex.Unlock()
+
 	metaPath := filepath.Join(ds.baseDir, fileID+".meta")
 
 	data, err := json.Marshal(meta)
@@ -124,6 +137,10 @@ func (ds *DiskStore) WriteMeta(fileID string, meta FileMeta) error {
 
 // ReadMeta reads metadata from disk
 func (ds *DiskStore) ReadMeta(fileID string) (FileMeta, error) {
+	mutex := ds.getMetaMutex(fileID)
+	mutex.RLock() // Shared lock for read
+	defer mutex.RUnlock()
+
 	metaPath := filepath.Join(ds.baseDir, fileID+".meta")
 
 	data, err := os.ReadFile(metaPath)
