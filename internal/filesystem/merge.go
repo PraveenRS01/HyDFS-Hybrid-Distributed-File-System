@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"hydfs/internal/logger"
@@ -18,6 +19,10 @@ type MergeCoordinator struct {
 	routingManager *routing.RoutingManager
 	rpcClient      *RPCClient
 	logger         *logger.Logger
+
+	// Merge coordination: prevent concurrent merges on same file
+	activeMerges map[string]bool
+	mergeMutex   sync.Mutex
 }
 
 // NewMergeCoordinator creates a new MERGE coordinator
@@ -26,11 +31,33 @@ func NewMergeCoordinator(routingManager *routing.RoutingManager, rpcClient *RPCC
 		routingManager: routingManager,
 		rpcClient:      rpcClient,
 		logger:         logger,
+		activeMerges:   make(map[string]bool),
 	}
 }
 
 // MergeFile initiates MERGE operation with perfect synchronization
 func (mc *MergeCoordinator) MergeFile(filename string) error {
+	// Check if merge is already running for this file
+	mc.mergeMutex.Lock()
+	if mc.activeMerges[filename] {
+		// Merge already in progress, skip
+		mc.mergeMutex.Unlock()
+		if mc.logger != nil {
+			mc.logger.Log("MERGE_SKIPPED", fmt.Sprintf("Merge already in progress for '%s', skipping", filename))
+		}
+		return fmt.Errorf("merge already in progress for file: %s", filename)
+	}
+	// Mark file as being merged
+	mc.activeMerges[filename] = true
+	mc.mergeMutex.Unlock()
+
+	// Ensure we release the lock when done (success or failure)
+	defer func() {
+		mc.mergeMutex.Lock()
+		delete(mc.activeMerges, filename)
+		mc.mergeMutex.Unlock()
+	}()
+
 	if mc.logger != nil {
 		mc.logger.Log("MERGE_START", fmt.Sprintf("Starting synchronized merge operation for file '%s'", filename))
 	}
@@ -101,10 +128,10 @@ func (mc *MergeCoordinator) MergeFile(filename string) error {
 
 	if !hasAnyAppendFiles {
 		if mc.logger != nil {
-			mc.logger.Log("MERGE_INFO", fmt.Sprintf("No append files exist on any replica - skipping reconstruction and going directly to cleanup"))
+			mc.logger.Log("MERGE_INFO", "No append files exist on any replica - skipping reconstruction and going directly to cleanup")
 		}
-		// Skip reconstruction and go directly to cleanup
-		err = mc.distributeCleanMetadata(filename, replicaAddrs)
+		// Skip reconstruction and go directly to cleanup (with no concurrent appends)
+		err = mc.distributeCleanMetadata(filename, replicaAddrs, []AppendEntry{})
 		if err != nil {
 			if mc.logger != nil {
 				mc.logger.Log("MERGE_ERROR", fmt.Sprintf("Failed to distribute clean metadata: %v", err))
@@ -142,8 +169,17 @@ func (mc *MergeCoordinator) MergeFile(filename string) error {
 		return err
 	}
 
-	// Step 9: Distribute clean metadata (empty appends) to ALL replicas
-	err = mc.distributeCleanMetadata(filename, replicaAddrs)
+	// Step 8.5: Detect concurrent appends that happened during merge
+	concurrentAppends := mc.detectConcurrentAppends(filename, sortedAppends, replicaAddrs)
+	if len(concurrentAppends) > 0 {
+		if mc.logger != nil {
+			mc.logger.Log("MERGE_CONCURRENT_APPENDS_DETECTED",
+				fmt.Sprintf("Detected %d concurrent append(s) during merge, preserving for next merge", len(concurrentAppends)))
+		}
+	}
+
+	// Step 9: Distribute clean metadata (with concurrent appends preserved)
+	err = mc.distributeCleanMetadata(filename, replicaAddrs, concurrentAppends)
 	if err != nil {
 		if mc.logger != nil {
 			mc.logger.Log("MERGE_ERROR", fmt.Sprintf("Failed to distribute clean metadata: %v", err))
@@ -379,13 +415,57 @@ func (mc *MergeCoordinator) waitForReconstructionCompletion(filename string, rep
 	return nil
 }
 
-// distributeCleanMetadata distributes clean metadata (empty appends) to ALL replicas
-func (mc *MergeCoordinator) distributeCleanMetadata(filename string, replicaAddrs []routing.Endpoint) error {
-	// Create clean metadata with empty appends
+// detectConcurrentAppends detects append entries that were added during the merge operation
+func (mc *MergeCoordinator) detectConcurrentAppends(filename string, originalAppends []AppendEntry, replicaAddrs []routing.Endpoint) []AppendEntry {
+	// Create a set of original append IDs for quick lookup
+	originalAppendIDs := make(map[string]bool)
+	for _, entry := range originalAppends {
+		originalAppendIDs[entry.AppendID] = true
+	}
+
+	// Collect current metadata from all replicas after reconstruction
+	concurrentAppendsMap := make(map[string]AppendEntry)
+
+	for _, endpoint := range replicaAddrs {
+		req := ReadMetaReq{FileID: filename}
+		resp := mc.rpcClient.SendReadMetaRPC(endpoint, req)
+		if resp.OK {
+			// Check each append in current metadata
+			for _, entry := range resp.Meta.Appends {
+				// If this append wasn't in the original merge set, it's concurrent
+				if !originalAppendIDs[entry.AppendID] {
+					concurrentAppendsMap[entry.AppendID] = entry
+					if mc.logger != nil {
+						mc.logger.Log("MERGE_CONCURRENT_APPEND_FOUND",
+							fmt.Sprintf("Found concurrent append: %s (timestamp=%d) on replica %s:%d",
+								entry.AppendID, entry.Timestamp, endpoint.IP, endpoint.Port))
+					}
+				}
+			}
+		}
+	}
+
+	// Convert map to sorted slice
+	var concurrentAppends []AppendEntry
+	for _, entry := range concurrentAppendsMap {
+		concurrentAppends = append(concurrentAppends, entry)
+	}
+
+	// Sort by timestamp to maintain ordering
+	sort.Slice(concurrentAppends, func(i, j int) bool {
+		return concurrentAppends[i].Timestamp < concurrentAppends[j].Timestamp
+	})
+
+	return concurrentAppends
+}
+
+// distributeCleanMetadata distributes clean metadata (with optional concurrent appends) to ALL replicas
+func (mc *MergeCoordinator) distributeCleanMetadata(filename string, replicaAddrs []routing.Endpoint, concurrentAppends []AppendEntry) error {
+	// Create clean metadata with concurrent appends preserved
 	cleanMeta := FileMeta{
 		FileID:       filename,
-		Length:       0,               // Will be updated by each replica
-		Appends:      []AppendEntry{}, // Empty append log
+		Length:       0,                 // Will be updated by each replica
+		Appends:      concurrentAppends, // Preserve concurrent appends for next merge
 		LastUpdateTS: time.Now().Unix(),
 	}
 
@@ -815,6 +895,10 @@ func (mh *MergeHandler) HandleTransferAppendFile(req TransferAppendFileReq) Tran
 
 // HandleMergeMetadata processes MERGE_METADATA request
 func (mh *MergeHandler) HandleMergeMetadata(req MergeMetadataReq) MergeMetadataResp {
+	// Print terminal message: Request received
+	fmt.Printf("[%s] [REPLICA] Received MERGE_METADATA request for '%s' (%d appends)\n",
+		time.Now().Format("15:04:05.000"), req.FileID, len(req.Meta.Appends))
+
 	if mh.logger != nil {
 		mh.logger.Log("TCP_MERGE_METADATA_REQUEST", fmt.Sprintf("Received MERGE_METADATA request for file %s (%d appends)",
 			req.FileID, len(req.Meta.Appends)))
@@ -842,11 +926,19 @@ func (mh *MergeHandler) HandleMergeMetadata(req MergeMetadataReq) MergeMetadataR
 		mh.logger.Log("MERGE_METADATA_SUCCESS", fmt.Sprintf("Updated metadata for %s (%d appends)", req.FileID, len(req.Meta.Appends)))
 	}
 
+	// Print terminal message: Operation completed
+	fmt.Printf("[%s] [REPLICA] Successfully updated MERGE metadata for '%s' (%d appends)\n",
+		time.Now().Format("15:04:05.000"), req.FileID, len(req.Meta.Appends))
+
 	return MergeMetadataResp{OK: true}
 }
 
 // HandleReconstructFile processes RECONSTRUCT_FILE request
 func (mh *MergeHandler) HandleReconstructFile(req ReconstructFileReq) ReconstructFileResp {
+	// Print terminal message: Request received
+	fmt.Printf("[%s] [REPLICA] Received RECONSTRUCT_FILE request for '%s'\n",
+		time.Now().Format("15:04:05.000"), req.FileID)
+
 	if mh.logger != nil {
 		mh.logger.Log("TCP_RECONSTRUCT_FILE_REQUEST", fmt.Sprintf("Received RECONSTRUCT_FILE request for file %s", req.FileID))
 	}
@@ -907,6 +999,10 @@ func (mh *MergeHandler) HandleReconstructFile(req ReconstructFileReq) Reconstruc
 			req.FileID, len(completeFile), len(localMeta.Appends)))
 	}
 
+	// Print terminal message: Operation completed
+	fmt.Printf("[%s] [REPLICA] Successfully reconstructed '%s' (%d bytes, %d appends processed)\n",
+		time.Now().Format("15:04:05.000"), req.FileID, len(completeFile), len(localMeta.Appends))
+
 	return ReconstructFileResp{OK: true}
 }
 
@@ -922,4 +1018,200 @@ func (mh *MergeHandler) HandleTransferAck(req TransferAckReq) TransferAckResp {
 
 	// Simply acknowledge the ACK
 	return TransferAckResp{OK: true}
+}
+
+// ============================================================================
+// BACKGROUND MERGE SERVICE
+// ============================================================================
+
+// BackgroundMergeService manages periodic automatic merging of files
+type BackgroundMergeService struct {
+	mergeCoordinator *MergeCoordinator
+	localStore       LocalStore
+	routingManager   *routing.RoutingManager
+	logger           *logger.Logger
+	selfNodeID       routing.NodeID
+
+	// Configuration
+	mergeInterval      time.Duration // How often to scan for files to merge
+	mergeTimeThreshold time.Duration // Minimum time since last append before merge
+
+	// State management
+	isRunning bool
+	stopChan  chan struct{}
+	ticker    *time.Ticker
+}
+
+// NewBackgroundMergeService creates a new background merge service
+func NewBackgroundMergeService(
+	mergeCoordinator *MergeCoordinator,
+	localStore LocalStore,
+	routingManager *routing.RoutingManager,
+	logger *logger.Logger,
+	selfNodeID routing.NodeID,
+	mergeInterval time.Duration,
+	mergeTimeThreshold time.Duration,
+) *BackgroundMergeService {
+	return &BackgroundMergeService{
+		mergeCoordinator:   mergeCoordinator,
+		localStore:         localStore,
+		routingManager:     routingManager,
+		logger:             logger,
+		selfNodeID:         selfNodeID,
+		mergeInterval:      mergeInterval,
+		mergeTimeThreshold: mergeTimeThreshold,
+		isRunning:          false,
+		stopChan:           make(chan struct{}),
+	}
+}
+
+// Start starts the background merge service
+func (bms *BackgroundMergeService) Start() {
+	if bms.isRunning {
+		return
+	}
+
+	bms.isRunning = true
+	bms.ticker = time.NewTicker(bms.mergeInterval)
+
+	if bms.logger != nil {
+		bms.logger.Log("BACKGROUND_MERGE_STARTED",
+			fmt.Sprintf("Background merge service started (interval: %v, time_threshold: %v)",
+				bms.mergeInterval, bms.mergeTimeThreshold))
+	}
+
+	go bms.run()
+}
+
+// run is the main event loop for background merge
+func (bms *BackgroundMergeService) run() {
+	for {
+		select {
+		case <-bms.ticker.C:
+			// Periodic tick - scan and merge eligible files
+			bms.scanAndMergeLocalFiles()
+
+		case <-bms.stopChan:
+			// Stop signal received
+			bms.ticker.Stop()
+			bms.isRunning = false
+			if bms.logger != nil {
+				bms.logger.Log("BACKGROUND_MERGE_STOPPED", "Background merge service stopped")
+			}
+			return
+		}
+	}
+}
+
+// scanAndMergeLocalFiles scans all local files and triggers merge for eligible ones
+func (bms *BackgroundMergeService) scanAndMergeLocalFiles() {
+	if bms.logger != nil {
+		bms.logger.Log("AUTO_MERGE_SCAN_START", "Starting automatic merge scan of local files")
+	}
+
+	// Phase 1: Discovery - get all local files
+	localFiles := bms.localStore.ListFiles()
+
+	if len(localFiles) == 0 {
+		if bms.logger != nil {
+			bms.logger.Log("AUTO_MERGE_SCAN_COMPLETE", "No local files found")
+		}
+		return
+	}
+
+	// Counters for summary
+	totalFiles := len(localFiles)
+	mergedCount := 0
+	skippedNotPrimary := 0
+	skippedNoAppends := 0
+	skippedTooRecent := 0
+	errorCount := 0
+
+	// Phase 2: Filter and Merge (per file)
+	for _, fileID := range localFiles {
+		// 2a. Check if this node is the PRIMARY replica for this file
+		replicaIDs, _ := bms.routingManager.GetReplicas(fileID)
+		if len(replicaIDs) == 0 || replicaIDs[0] != bms.selfNodeID {
+			// Not primary replica, skip
+			skippedNotPrimary++
+			continue
+		}
+
+		// 2b. Check merge eligibility by reading metadata
+		meta, err := bms.localStore.ReadMeta(fileID)
+		if err != nil {
+			// Failed to read metadata, skip with error
+			if bms.logger != nil {
+				bms.logger.Log("AUTO_MERGE_ERROR",
+					fmt.Sprintf("Failed to read metadata for %s: %v", fileID, err))
+			}
+			errorCount++
+			continue
+		}
+
+		// Check if file has pending appends
+		if len(meta.Appends) == 0 {
+			// No pending appends, skip
+			skippedNoAppends++
+			continue
+		}
+
+		// Check time since last append
+		timeSinceLastAppend := time.Since(time.Unix(meta.LastUpdateTS, 0))
+		if timeSinceLastAppend < bms.mergeTimeThreshold {
+			// Too recent, wait for threshold
+			skippedTooRecent++
+			continue
+		}
+
+		// 2c. File is eligible for merge - trigger merge (non-blocking)
+		if bms.logger != nil {
+			bms.logger.Log("AUTO_MERGE_TRIGGER",
+				fmt.Sprintf("Triggering automatic merge for '%s' (appends: %d, time_since_last: %v)",
+					fileID, len(meta.Appends), timeSinceLastAppend))
+		}
+
+		// Execute merge
+		err = bms.mergeCoordinator.MergeFile(fileID)
+		if err != nil {
+			// Merge failed, log error and continue with other files
+			if bms.logger != nil {
+				bms.logger.Log("AUTO_MERGE_FAILED",
+					fmt.Sprintf("Automatic merge failed for '%s': %v", fileID, err))
+			}
+			errorCount++
+		} else {
+			// Merge succeeded
+			if bms.logger != nil {
+				bms.logger.Log("AUTO_MERGE_SUCCESS",
+					fmt.Sprintf("Automatic merge completed successfully for '%s'", fileID))
+			}
+			mergedCount++
+		}
+	}
+
+	// Phase 3: Summary
+	if bms.logger != nil {
+		bms.logger.Log("AUTO_MERGE_SCAN_COMPLETE",
+			fmt.Sprintf("Scan complete: total=%d, merged=%d, skipped_not_primary=%d, skipped_no_appends=%d, skipped_too_recent=%d, errors=%d",
+				totalFiles, mergedCount, skippedNotPrimary, skippedNoAppends, skippedTooRecent, errorCount))
+	}
+}
+
+// Stop stops the background merge service
+func (bms *BackgroundMergeService) Stop() {
+	if !bms.isRunning {
+		return
+	}
+
+	if bms.logger != nil {
+		bms.logger.Log("BACKGROUND_MERGE_STOPPING", "Stopping background merge service")
+	}
+
+	select {
+	case <-bms.stopChan:
+		// Already stopped
+	default:
+		close(bms.stopChan)
+	}
 }

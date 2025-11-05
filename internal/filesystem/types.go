@@ -188,3 +188,26 @@ type TransferAckResp struct {
 	OK  bool   `json:"ok"`
 	Err string `json:"err,omitempty"`
 }
+
+// TRIGGER_APPEND operation messages (for multiappend)
+type TriggerAppendReq struct {
+	MessageType   string `json:"message_type"`   // "TRIGGER_APPEND"
+	LocalFilename string `json:"local_filename"` // Local file to append from target VM
+	HyDFSFilename string `json:"hydfs_filename"` // HyDFS file to append to
+}
+
+type TriggerAppendResp struct {
+	OK  bool   `json:"ok"`
+	Err string `json:"err,omitempty"`
+}
+
+// CHECK_FILE_EXISTS operation messages (for ls operation)
+type CheckFileExistsReq struct {
+	FileID string `json:"file_id"` // Filename to check
+}
+
+type CheckFileExistsResp struct {
+	OK     bool   `json:"ok"`
+	Exists bool   `json:"exists"`
+	Err    string `json:"err,omitempty"`
+}

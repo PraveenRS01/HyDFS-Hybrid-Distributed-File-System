@@ -3,6 +3,9 @@ package filesystem
 import (
 	"fmt"
 	"sort"
+	"strconv"
+	"strings"
+	"time"
 
 	"hydfs/internal/logger"
 	"hydfs/internal/routing"
@@ -112,6 +115,10 @@ func NewGetHandler(localStore LocalStore, logger *logger.Logger) *GetHandler {
 
 // HandleGetFile processes GET_FILE request
 func (gh *GetHandler) HandleGetFile(req GetFileReq) GetFileResp {
+	// Print terminal message: Request received
+	fmt.Printf("[%s] [REPLICA] Received GET request for '%s'\n",
+		time.Now().Format("15:04:05.000"), req.FileID)
+
 	// 1. Check if file exists
 	if !gh.localStore.FileExists(req.FileID) {
 		if gh.logger != nil {
@@ -151,6 +158,10 @@ func (gh *GetHandler) HandleGetFile(req GetFileReq) GetFileResp {
 		gh.logger.Log("GET_FILE_SUCCESS", fmt.Sprintf("Reconstructed file %s: original=%d bytes, final=%d bytes, appends=%d",
 			req.FileID, len(originalData), len(completeFile), len(meta.Appends)))
 	}
+
+	// Print terminal message: Operation completed
+	fmt.Printf("[%s] [REPLICA] Successfully retrieved '%s' (%d bytes, %d appends)\n",
+		time.Now().Format("15:04:05.000"), req.FileID, len(completeFile), len(meta.Appends))
 
 	return GetFileResp{
 		OK:           true,
@@ -256,4 +267,87 @@ func (gh *GetHandler) HandleReadMeta(req ReadMetaReq) ReadMetaResp {
 	}
 
 	return ReadMetaResp{OK: true, Meta: meta}
+}
+
+// ============================================================================
+// GET FROM REPLICA COORDINATOR (Direct Replica Access)
+// ============================================================================
+
+// GetFromReplicaCoordinator handles direct file retrieval from specific replica
+type GetFromReplicaCoordinator struct {
+	rpcClient *RPCClient
+	logger    *logger.Logger
+}
+
+// NewGetFromReplicaCoordinator creates coordinator for direct replica access
+func NewGetFromReplicaCoordinator(rpcClient *RPCClient, logger *logger.Logger) *GetFromReplicaCoordinator {
+	return &GetFromReplicaCoordinator{
+		rpcClient: rpcClient,
+		logger:    logger,
+	}
+}
+
+// GetFromReplica fetches file directly from specified replica (no routing, no quorum)
+func (gfr *GetFromReplicaCoordinator) GetFromReplica(vmAddress string, filename string) ([]byte, error) {
+	// Parse VM address (format: "IP:Port" or just "IP")
+	ip, port, err := gfr.parseVMAddress(vmAddress)
+	if err != nil {
+		if gfr.logger != nil {
+			gfr.logger.Log("GET_FROM_REPLICA_ERROR", fmt.Sprintf("Failed to parse VM address '%s': %v", vmAddress, err))
+		}
+		return nil, fmt.Errorf("invalid VM address: %v", err)
+	}
+
+	if gfr.logger != nil {
+		gfr.logger.Log("GET_FROM_REPLICA_START", fmt.Sprintf("Fetching '%s' directly from replica %s:%d", filename, ip, port))
+	}
+
+	// Create endpoint for target replica (NodeID not needed for direct access)
+	endpoint := routing.Endpoint{
+		IP:     ip,
+		Port:   uint16(port),
+		NodeID: 0, // Not used in direct access
+	}
+
+	// Send GET_FILE RPC directly to this specific replica
+	req := GetFileReq{FileID: filename}
+	resp := gfr.rpcClient.SendGetFileRPC(endpoint, req)
+
+	if !resp.OK {
+		if gfr.logger != nil {
+			gfr.logger.Log("GET_FROM_REPLICA_FAILED", fmt.Sprintf("Failed to get '%s' from %s:%d: %s", filename, ip, port, resp.Err))
+		}
+		return nil, fmt.Errorf("replica %s:%d returned error: %s", ip, port, resp.Err)
+	}
+
+	if gfr.logger != nil {
+		gfr.logger.Log("GET_FROM_REPLICA_SUCCESS", fmt.Sprintf("Retrieved '%s' from replica %s:%d (%d bytes, %d appends)", filename, ip, port, len(resp.Data), resp.AppendCount))
+	}
+
+	return resp.Data, nil
+}
+
+// parseVMAddress parses VM address in format "IP:Port" or "IP" (defaults to 5000)
+// Works with both localhost:5001 and actual VM IPs like 172.22.156.10:5000
+func (gfr *GetFromReplicaCoordinator) parseVMAddress(vmAddress string) (string, int, error) {
+	parts := strings.Split(vmAddress, ":")
+
+	if len(parts) == 1 {
+		// Only IP provided, assume default port 5000
+		return parts[0], 5000, nil
+	}
+
+	if len(parts) == 2 {
+		// IP:Port provided
+		port, err := strconv.Atoi(parts[1])
+		if err != nil {
+			return "", 0, fmt.Errorf("invalid port: %v", err)
+		}
+		if port < 1 || port > 65535 {
+			return "", 0, fmt.Errorf("port out of range: %d", port)
+		}
+		return parts[0], port, nil
+	}
+
+	return "", 0, fmt.Errorf("invalid format (expected IP:Port or IP)")
 }
