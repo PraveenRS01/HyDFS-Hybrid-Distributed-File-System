@@ -65,11 +65,14 @@ func NewFileSystem(udpServer *network.UDPServer, nodeIDStr string, logger *logge
 	multiAppendCoordinator := NewMultiAppendCoordinator(rpcClient, logger)
 	lsCoordinator := NewLsCoordinator(routingManager, rpcClient, logger)
 
-	// Create handlers
+	// Create re-replication service first (we need its BandwidthTracker for replicateHandler)
+	reReplicationService := NewReReplicationService(routingManager, rpcClient, localStore, logger, selfNodeID)
+
+	// Create handlers (replicateHandler needs BandwidthTracker from reReplicationService)
 	createHandler := NewCreateHandler(localStore, logger)
 	getHandler := NewGetHandler(localStore, logger)
 	appendHandler := NewAppendHandler(localStore, logger)
-	replicateHandler := NewReplicateHandler(localStore, logger)
+	replicateHandler := NewReplicateHandler(localStore, logger, reReplicationService.bandwidthTracker)
 	mergeHandler := NewMergeHandler(localStore, logger)
 
 	// Note: fileSystem is needed for multiAppendHandler (to call AppendFile)
@@ -81,9 +84,6 @@ func NewFileSystem(udpServer *network.UDPServer, nodeIDStr string, logger *logge
 
 	// Create unified handler
 	handler := NewFileSystemHandler(createHandler, getHandler, appendHandler, replicateHandler, mergeHandler, multiAppendHandler, localStore, logger)
-
-	// Create re-replication service
-	reReplicationService := NewReReplicationService(routingManager, rpcClient, localStore, logger, selfNodeID)
 
 	// Create background merge service (30s interval, 60s time threshold)
 	backgroundMergeService := NewBackgroundMergeService(

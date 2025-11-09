@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -62,7 +63,15 @@ func (mc *MergeCoordinator) MergeFile(filename string) error {
 		mc.logger.Log("MERGE_START", fmt.Sprintf("Starting synchronized merge operation for file '%s'", filename))
 	}
 
+	// Start timing for coordinator-side merge
+	startTime := time.Now()
+	var phase1Time, phase2Time, phase4Time, phase5Time, phase7Time, phase8Time, phase8_5Time, phase9Time time.Duration
+	fastPath := false
+	numReplicas := 0
+	numAppends := 0
+
 	// Step 1: Collect metadata from ALL replicas (not quorum)
+	phaseStart := time.Now()
 	metas, err := mc.collectMetadataFromAllReplicas(filename)
 	if err != nil {
 		if mc.logger != nil {
@@ -74,13 +83,18 @@ func (mc *MergeCoordinator) MergeFile(filename string) error {
 	if len(metas) == 0 {
 		return fmt.Errorf("no metadata collected from any replica")
 	}
+	phase1Time = time.Since(phaseStart)
 
 	if mc.logger != nil {
 		mc.logger.Log("MERGE_METADATA_COLLECTED", fmt.Sprintf("Collected metadata from %d replicas", len(metas)))
 	}
 
 	// Step 2: Union append entries by AppendID, sort by client timestamp
+	phaseStart = time.Now()
 	sortedAppends := mc.unionAndSortAppendsByTimestamp(metas)
+
+	phase2Time = time.Since(phaseStart)
+	numAppends = len(sortedAppends)
 
 	if mc.logger != nil {
 		mc.logger.Log("MERGE_APPENDS_MERGED", fmt.Sprintf("Merged %d unique append entries", len(sortedAppends)))
@@ -91,8 +105,10 @@ func (mc *MergeCoordinator) MergeFile(filename string) error {
 
 	// Step 4: Get replica addresses for distribution
 	_, replicaAddrs := mc.routingManager.GetReplicas(filename)
+	numReplicas = len(replicaAddrs)
 
 	// Step 5: Distribute merged metadata to ALL replicas
+	phaseStart = time.Now()
 	err = mc.distributeMergedMetadata(mergedMeta, replicaAddrs)
 	if err != nil {
 		if mc.logger != nil {
@@ -100,8 +116,10 @@ func (mc *MergeCoordinator) MergeFile(filename string) error {
 		}
 		return err
 	}
+	phase4Time = time.Since(phaseStart)
 
 	// Step 6: Identify missing append files per replica
+	phaseStart = time.Now()
 	inventory, err := mc.collectAppendFileInventory(filename, sortedAppends)
 	if err != nil {
 		if mc.logger != nil {
@@ -109,6 +127,7 @@ func (mc *MergeCoordinator) MergeFile(filename string) error {
 		}
 		return err
 	}
+	phase5Time = time.Since(phaseStart)
 
 	missingFiles := mc.identifyMissingFiles(inventory)
 
@@ -127,10 +146,12 @@ func (mc *MergeCoordinator) MergeFile(filename string) error {
 	}
 
 	if !hasAnyAppendFiles {
+		fastPath = true
 		if mc.logger != nil {
 			mc.logger.Log("MERGE_INFO", "No append files exist on any replica - skipping reconstruction and going directly to cleanup")
 		}
 		// Skip reconstruction and go directly to cleanup (with no concurrent appends)
+		phaseStart = time.Now()
 		err = mc.distributeCleanMetadata(filename, replicaAddrs, []AppendEntry{})
 		if err != nil {
 			if mc.logger != nil {
@@ -138,14 +159,25 @@ func (mc *MergeCoordinator) MergeFile(filename string) error {
 			}
 			return err
 		}
+		phase9Time = time.Since(phaseStart)
+
+		totalDuration := time.Since(startTime)
+		mc.writeCoordinatorMetrics(filename, totalDuration, phase1Time, phase2Time, phase4Time, phase5Time, phase7Time, phase8Time, phase8_5Time, phase9Time, fastPath, numReplicas, numAppends)
 
 		if mc.logger != nil {
 			mc.logger.Log("MERGE_SUCCESS", fmt.Sprintf("Successfully completed synchronized merge for file '%s' with %d append entries (no reconstruction needed)", filename, len(sortedAppends)))
+			mc.logger.Log("MERGE_COORDINATOR_DURATION", fmt.Sprintf("Coordinator merge time: %d μs (%.3f ms) - Fast Path", totalDuration.Microseconds(), float64(totalDuration.Microseconds())/1000.0))
 		}
+
+		// Print terminal message
+		fmt.Printf("[%s] [COORDINATOR] Merge '%s' completed in %d μs (%.3f ms) - Fast Path\n",
+			time.Now().Format("15:04:05.000"), filename, totalDuration.Microseconds(), float64(totalDuration.Microseconds())/1000.0)
+
 		return nil
 	}
 
 	// Step 7: Transfer missing files with ACK confirmation
+	phaseStart = time.Now()
 	if len(missingFiles) > 0 {
 		err = mc.transferMissingFilesWithACK(missingFiles, inventory, replicaAddrs)
 		if err != nil {
@@ -159,8 +191,10 @@ func (mc *MergeCoordinator) MergeFile(filename string) error {
 			mc.logger.Log("MERGE_INFO", fmt.Sprintf("No file transfers needed - all replicas already have all append files"))
 		}
 	}
+	phase7Time = time.Since(phaseStart)
 
 	// Step 8: Wait for reconstruction completion on ALL replicas
+	phaseStart = time.Now()
 	err = mc.waitForReconstructionCompletion(filename, replicaAddrs)
 	if err != nil {
 		if mc.logger != nil {
@@ -168,8 +202,10 @@ func (mc *MergeCoordinator) MergeFile(filename string) error {
 		}
 		return err
 	}
+	phase8Time = time.Since(phaseStart)
 
 	// Step 8.5: Detect concurrent appends that happened during merge
+	phaseStart = time.Now()
 	concurrentAppends := mc.detectConcurrentAppends(filename, sortedAppends, replicaAddrs)
 	if len(concurrentAppends) > 0 {
 		if mc.logger != nil {
@@ -177,8 +213,10 @@ func (mc *MergeCoordinator) MergeFile(filename string) error {
 				fmt.Sprintf("Detected %d concurrent append(s) during merge, preserving for next merge", len(concurrentAppends)))
 		}
 	}
+	phase8_5Time = time.Since(phaseStart)
 
 	// Step 9: Distribute clean metadata (with concurrent appends preserved)
+	phaseStart = time.Now()
 	err = mc.distributeCleanMetadata(filename, replicaAddrs, concurrentAppends)
 	if err != nil {
 		if mc.logger != nil {
@@ -186,10 +224,19 @@ func (mc *MergeCoordinator) MergeFile(filename string) error {
 		}
 		return err
 	}
+	phase9Time = time.Since(phaseStart)
+
+	totalDuration := time.Since(startTime)
+	mc.writeCoordinatorMetrics(filename, totalDuration, phase1Time, phase2Time, phase4Time, phase5Time, phase7Time, phase8Time, phase8_5Time, phase9Time, fastPath, numReplicas, numAppends)
 
 	if mc.logger != nil {
 		mc.logger.Log("MERGE_SUCCESS", fmt.Sprintf("Successfully completed synchronized merge for file '%s' with %d append entries", filename, len(sortedAppends)))
+		mc.logger.Log("MERGE_COORDINATOR_DURATION", fmt.Sprintf("Coordinator merge time: %d μs (%.3f ms) - Full Reconstruction", totalDuration.Microseconds(), float64(totalDuration.Microseconds())/1000.0))
 	}
+
+	// Print terminal message
+	fmt.Printf("[%s] [COORDINATOR] Merge '%s' completed in %d μs (%.3f ms) - Full Reconstruction\n",
+		time.Now().Format("15:04:05.000"), filename, totalDuration.Microseconds(), float64(totalDuration.Microseconds())/1000.0)
 
 	return nil
 }
@@ -758,6 +805,128 @@ func (mc *MergeCoordinator) transferSingleAppendFile(sourceAddr, destAddr routin
 	return nil
 }
 
+// writeCoordinatorMetrics writes coordinator-side merge metrics to file
+func (mc *MergeCoordinator) writeCoordinatorMetrics(filename string, totalDuration, phase1, phase2, phase4, phase5, phase7, phase8, phase8_5, phase9 time.Duration, fastPath bool, numReplicas, numAppends int) {
+	// Create metrics directory if it doesn't exist
+	metricsDir := "metrics"
+	err := os.MkdirAll(metricsDir, 0755)
+	if err != nil {
+		if mc.logger != nil {
+			mc.logger.Log("MERGE_COORDINATOR_METRICS_ERROR", fmt.Sprintf("Failed to create metrics directory: %v", err))
+		}
+		return
+	}
+
+	// Create metrics filename with timestamp
+	timestamp := time.Now().Format("20060102_150405")
+	metricsFilename := fmt.Sprintf("%s/merge_coordinator_%s_%s.txt", metricsDir, filename, timestamp)
+
+	// Convert to microseconds for precision
+	totalUs := totalDuration.Microseconds()
+	totalMs := float64(totalUs) / 1000.0
+
+	// Calculate percentages
+	calcPercent := func(phaseDur time.Duration) float64 {
+		if totalDuration == 0 {
+			return 0
+		}
+		return float64(phaseDur.Microseconds()) * 100.0 / float64(totalUs)
+	}
+
+	// Determine merge type
+	mergeType := "Full Reconstruction"
+	if fastPath {
+		mergeType = "Fast Path (metadata-only)"
+	}
+
+	// Format metrics content with conditional phases
+	var content string
+	if fastPath {
+		// Fast path: only phases 1, 2, 4, 5, 9
+		content = fmt.Sprintf(`Merge Coordinator Timing Metrics
+=================================
+Filename: %s
+Timestamp: %s
+Merge Type: %s
+
+Total Merge Duration: %d μs (%.3f ms)
+
+Phase Breakdown:
+  1. Metadata Collection:     %d μs (%.1f%%)
+  2. Union & Sort:             %d μs (%.1f%%)
+  4. Metadata Distribution:    %d μs (%.1f%%)
+  5. Inventory Collection:     %d μs (%.1f%%)
+  9. Cleanup Distribution:     %d μs (%.1f%%)
+
+Metadata:
+  Number of Replicas: %d
+  Number of Appends: %d
+`,
+			filename,
+			time.Now().Format("2006-01-02 15:04:05"),
+			mergeType,
+			totalUs, totalMs,
+			phase1.Microseconds(), calcPercent(phase1),
+			phase2.Microseconds(), calcPercent(phase2),
+			phase4.Microseconds(), calcPercent(phase4),
+			phase5.Microseconds(), calcPercent(phase5),
+			phase9.Microseconds(), calcPercent(phase9),
+			numReplicas,
+			numAppends)
+	} else {
+		// Full reconstruction: all phases
+		content = fmt.Sprintf(`Merge Coordinator Timing Metrics
+=================================
+Filename: %s
+Timestamp: %s
+Merge Type: %s
+
+Total Merge Duration: %d μs (%.3f ms)
+
+Phase Breakdown:
+  1. Metadata Collection:     %d μs (%.1f%%)
+  2. Union & Sort:             %d μs (%.1f%%)
+  4. Metadata Distribution:    %d μs (%.1f%%)
+  5. Inventory Collection:     %d μs (%.1f%%)
+  7. File Transfers:           %d μs (%.1f%%)
+  8. Reconstruction Wait:      %d μs (%.1f%%)
+  8.5. Concurrent Detection:   %d μs (%.1f%%)
+  9. Cleanup Distribution:     %d μs (%.1f%%)
+
+Metadata:
+  Number of Replicas: %d
+  Number of Appends: %d
+`,
+			filename,
+			time.Now().Format("2006-01-02 15:04:05"),
+			mergeType,
+			totalUs, totalMs,
+			phase1.Microseconds(), calcPercent(phase1),
+			phase2.Microseconds(), calcPercent(phase2),
+			phase4.Microseconds(), calcPercent(phase4),
+			phase5.Microseconds(), calcPercent(phase5),
+			phase7.Microseconds(), calcPercent(phase7),
+			phase8.Microseconds(), calcPercent(phase8),
+			phase8_5.Microseconds(), calcPercent(phase8_5),
+			phase9.Microseconds(), calcPercent(phase9),
+			numReplicas,
+			numAppends)
+	}
+
+	// Write to file
+	err = os.WriteFile(metricsFilename, []byte(content), 0644)
+	if err != nil {
+		if mc.logger != nil {
+			mc.logger.Log("MERGE_COORDINATOR_METRICS_ERROR", fmt.Sprintf("Failed to write coordinator metrics file: %v", err))
+		}
+		return
+	}
+
+	if mc.logger != nil {
+		mc.logger.Log("MERGE_COORDINATOR_METRICS_WRITTEN", fmt.Sprintf("Wrote coordinator metrics to %s", metricsFilename))
+	}
+}
+
 // MergeHandler handles incoming MERGE requests
 type MergeHandler struct {
 	localStore LocalStore
@@ -935,6 +1104,9 @@ func (mh *MergeHandler) HandleMergeMetadata(req MergeMetadataReq) MergeMetadataR
 
 // HandleReconstructFile processes RECONSTRUCT_FILE request
 func (mh *MergeHandler) HandleReconstructFile(req ReconstructFileReq) ReconstructFileResp {
+	// Start timing for replica processing
+	startTime := time.Now()
+
 	// Print terminal message: Request received
 	fmt.Printf("[%s] [REPLICA] Received RECONSTRUCT_FILE request for '%s'\n",
 		time.Now().Format("15:04:05.000"), req.FileID)
@@ -994,14 +1166,23 @@ func (mh *MergeHandler) HandleReconstructFile(req ReconstructFileReq) Reconstruc
 		}
 	}
 
+	// Calculate reconstruction time
+	duration := time.Since(startTime)
+
 	if mh.logger != nil {
 		mh.logger.Log("RECONSTRUCT_SUCCESS", fmt.Sprintf("Successfully reconstructed file %s (%d bytes, %d appends processed)",
 			req.FileID, len(completeFile), len(localMeta.Appends)))
+		mh.logger.Log("RECONSTRUCT_DURATION", fmt.Sprintf("Replica reconstruction time for '%s': %d μs (%d appends)",
+			req.FileID, duration.Microseconds(), len(localMeta.Appends)))
 	}
 
+	// Write metrics to file
+	mh.writeMergeMetrics(req.FileID, duration.Microseconds(), len(localMeta.Appends), len(completeFile))
+
 	// Print terminal message: Operation completed
-	fmt.Printf("[%s] [REPLICA] Successfully reconstructed '%s' (%d bytes, %d appends processed)\n",
-		time.Now().Format("15:04:05.000"), req.FileID, len(completeFile), len(localMeta.Appends))
+	fmt.Printf("[%s] [REPLICA] Successfully reconstructed '%s' (%d bytes, %d appends processed) in %d μs (%.3f ms)\n",
+		time.Now().Format("15:04:05.000"), req.FileID, len(completeFile), len(localMeta.Appends),
+		duration.Microseconds(), float64(duration.Microseconds())/1000.0)
 
 	return ReconstructFileResp{OK: true}
 }
@@ -1018,6 +1199,56 @@ func (mh *MergeHandler) HandleTransferAck(req TransferAckReq) TransferAckResp {
 
 	// Simply acknowledge the ACK
 	return TransferAckResp{OK: true}
+}
+
+// writeMergeMetrics writes merge reconstruction metrics to file
+func (mh *MergeHandler) writeMergeMetrics(filename string, durationUs int64, numAppends int, finalSize int) {
+	// Create metrics directory if it doesn't exist
+	metricsDir := "metrics"
+	err := os.MkdirAll(metricsDir, 0755)
+	if err != nil {
+		if mh.logger != nil {
+			mh.logger.Log("MERGE_METRICS_ERROR", fmt.Sprintf("Failed to create metrics directory: %v", err))
+		}
+		return
+	}
+
+	// Create metrics filename with timestamp
+	timestamp := time.Now().Format("20060102_150405")
+	metricsFilename := fmt.Sprintf("%s/merge_replica_%s_%s.txt", metricsDir, filename, timestamp)
+
+	// Calculate milliseconds as floating point for readability
+	durationMs := float64(durationUs) / 1000.0
+
+	// Format metrics content
+	content := fmt.Sprintf(`Merge Replica Processing Metrics
+=================================
+Filename: %s
+Timestamp: %s
+
+Reconstruction Time: %d μs (%.3f ms)
+Number of Appends Processed: %d
+Total File Size After Merge: %d bytes
+`,
+		filename,
+		time.Now().Format("2006-01-02 15:04:05"),
+		durationUs,
+		durationMs,
+		numAppends,
+		finalSize)
+
+	// Write to file
+	err = os.WriteFile(metricsFilename, []byte(content), 0644)
+	if err != nil {
+		if mh.logger != nil {
+			mh.logger.Log("MERGE_METRICS_ERROR", fmt.Sprintf("Failed to write metrics file: %v", err))
+		}
+		return
+	}
+
+	if mh.logger != nil {
+		mh.logger.Log("MERGE_METRICS_WRITTEN", fmt.Sprintf("Wrote merge metrics to %s", metricsFilename))
+	}
 }
 
 // ============================================================================

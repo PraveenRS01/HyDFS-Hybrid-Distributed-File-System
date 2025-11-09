@@ -9,15 +9,17 @@ import (
 
 // ReplicateHandler handles incoming REPLICATE_FILE requests
 type ReplicateHandler struct {
-	localStore LocalStore
-	logger     *logger.Logger
+	localStore       LocalStore
+	logger           *logger.Logger
+	bandwidthTracker *BandwidthTracker
 }
 
 // NewReplicateHandler creates a new replicate handler
-func NewReplicateHandler(localStore LocalStore, logger *logger.Logger) *ReplicateHandler {
+func NewReplicateHandler(localStore LocalStore, logger *logger.Logger, bandwidthTracker *BandwidthTracker) *ReplicateHandler {
 	return &ReplicateHandler{
-		localStore: localStore,
-		logger:     logger,
+		localStore:       localStore,
+		logger:           logger,
+		bandwidthTracker: bandwidthTracker,
 	}
 }
 
@@ -26,6 +28,13 @@ func (rh *ReplicateHandler) HandleReplicateFile(req ReplicateFileReq) ReplicateF
 	// Print terminal message: Request received
 	fmt.Printf("[%s] [REPLICA] Received REPLICATE request for '%s' (base=%d bytes, appends=%d files)\n",
 		time.Now().Format("15:04:05.000"), req.FileID, len(req.BaseFile), len(req.AppendFiles))
+
+	// Track received bytes
+	appendFilesSize := 0
+	for _, data := range req.AppendFiles {
+		appendFilesSize += len(data)
+	}
+	rh.bandwidthTracker.RecordReplicateReceived(len(req.BaseFile), appendFilesSize, req.Meta)
 
 	if rh.logger != nil {
 		rh.logger.Log("REPLICATE_FILE_START", fmt.Sprintf("Replicating file %s (base=%d bytes, appends=%d files)",

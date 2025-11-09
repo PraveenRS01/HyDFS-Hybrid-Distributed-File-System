@@ -23,6 +23,9 @@ func main() {
 	introducerPort := flag.Int("introducer-port", 0, "Introducer port")
 	isIntroducer := flag.Bool("introducer", false, "Run as introducer")
 	port := flag.Int("port", 5000, "UDP port for communication")
+	autoJoin := flag.Bool("auto-join", false, "Automatically join cluster on startup")
+	batchCreateDir := flag.String("batch-create", "", "Batch create files in directory")
+	batchCount := flag.Int("batch-count", 0, "Number of files to upload (0 = all files)")
 
 	// Gossip configuration
 	gossipInterval := flag.Duration("gossip-interval", 500*time.Millisecond, "Gossip interval")
@@ -113,6 +116,26 @@ func main() {
 	defer fileSystem.Stop()
 
 	fmt.Println("HyDFS node initialized successfully!")
+
+	// Auto-join if flag is set
+	if *autoJoin {
+		fmt.Println("\nAuto-joining cluster...")
+		handleJoin(gossipNode, *introducerHost, *introducerPort, *isIntroducer, loggerInstance)
+		time.Sleep(2 * time.Second) // Wait for membership to stabilize
+	}
+
+	// Batch-create if flag is set
+	if *batchCreateDir != "" {
+		if *batchCount > 0 {
+			fmt.Printf("\nBatch-creating %d files from directory: %s\n", *batchCount, *batchCreateDir)
+		} else {
+			fmt.Printf("\nBatch-creating all files from directory: %s\n", *batchCreateDir)
+		}
+		batchCreateFromDirectory(fileSystem, *batchCreateDir, *batchCount, loggerInstance)
+		fmt.Println("\nBatch-create completed. Node continues running...")
+		fmt.Println()
+	}
+
 	fmt.Println("\n=== Available Commands ===")
 	fmt.Println("\nMembership commands:")
 	fmt.Println("  join | list_mem | list_self | leave | quit")
@@ -587,4 +610,59 @@ func handleMultiAppend(
 	loggerInstance.Log("MULTIAPPEND_SUCCESS",
 		fmt.Sprintf("Triggered %d concurrent appends to %s",
 			len(vmAddresses), hydfsFilename))
+}
+
+func batchCreateFromDirectory(fs *filesystem.FileSystem, dir string, count int, logger *logger.Logger) {
+	// Read all files in directory
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		fmt.Printf("Error reading directory '%s': %v\n", dir, err)
+		logger.Log("BATCH_CREATE_ERROR", fmt.Sprintf("Failed to read directory %s: %v", dir, err))
+		return
+	}
+
+	successCount := 0
+	errorCount := 0
+	uploadedCount := 0
+
+	// Create each file in HyDFS
+	for _, file := range files {
+		if file.IsDir() {
+			continue // Skip directories
+		}
+
+		// Check if we've reached the limit
+		if count > 0 && uploadedCount >= count {
+			break
+		}
+
+		localPath := fmt.Sprintf("%s/%s", dir, file.Name())
+		hydfsFilename := file.Name()
+
+		// Read local file
+		data, err := os.ReadFile(localPath)
+		if err != nil {
+			fmt.Printf("Error reading file '%s': %v\n", localPath, err)
+			logger.Log("BATCH_CREATE_FILE_ERROR", fmt.Sprintf("Failed to read file %s: %v", localPath, err))
+			errorCount++
+			continue
+		}
+
+		// Create file in HyDFS
+		err = fs.CreateFile(hydfsFilename, data)
+		if err != nil {
+			fmt.Printf("Error creating HyDFS file '%s': %v\n", hydfsFilename, err)
+			logger.Log("BATCH_CREATE_ERROR", fmt.Sprintf("Failed to create HyDFS file %s: %v", hydfsFilename, err))
+			errorCount++
+		} else {
+			fmt.Printf("Created '%s' (%d bytes)\n", hydfsFilename, len(data))
+			logger.Log("BATCH_CREATE_SUCCESS", fmt.Sprintf("Created %s (%d bytes)", hydfsFilename, len(data)))
+			successCount++
+		}
+
+		uploadedCount++
+	}
+
+	fmt.Printf("\nBatch-create summary: %d succeeded, %d failed\n", successCount, errorCount)
+	logger.Log("BATCH_CREATE_COMPLETE", fmt.Sprintf("Batch-create completed: %d succeeded, %d failed", successCount, errorCount))
 }

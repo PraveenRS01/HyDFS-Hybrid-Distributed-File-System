@@ -11,3 +11,5 @@ kaggle.json
 .cursor/
 bin/
 claude.md
+test_merge_files/
+test_files/
