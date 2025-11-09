@@ -288,6 +288,23 @@ ssh <netid>@fa25-cs425-5902.cs.illinois.edu -t 'tmux attach -t hydfs'
 | **APPEND** | `append <localfile> <HyDFSfilename>` | Append local file contents to HyDFS file |
 | **MERGE** | `merge <HyDFSfilename>` | Manually trigger merge operation |
 
+### **Demo Operations (Testing & Debugging)**
+
+| Command | Syntax | Description |
+|---------|--------|-------------|
+| **ls** | `ls <HyDFSfilename>` | List all VM addresses (with NodeIDs) storing this file; shows FileID |
+| **liststore** | `liststore` | List all HyDFS files stored on this VM with their FileIDs and VM's NodeID |
+| **getfromreplica** | `getfromreplica <VMaddress> <HyDFSfilename> <localfile>` | Fetch file directly from a specific replica (bypasses quorum) |
+| **list_mem_ids** | `list_mem_ids` | List all members with their NodeIDs sorted by NodeID |
+| **multiappend** | `multiappend <HyDFSfilename> <VM1,VM2,...> <localfile1,localfile2,...>` | Trigger concurrent appends from multiple VMs simultaneously |
+
+**When to use demo operations:**
+- **`ls`**: Verify replica placement, check if file exists on expected nodes, inspect before/after re-replication
+- **`liststore`**: Check what files are stored locally, verify storage distribution across cluster
+- **`getfromreplica`**: Verify specific replica's file content, debug inconsistencies between replicas
+- **`list_mem_ids`**: View NodeID assignments for debugging consistent hashing and replica selection
+- **`multiappend`**: Test concurrent append handling and eventual consistency guarantees
+
 ### **Example Workflow**
 
 ```bash
@@ -314,6 +331,50 @@ Successfully merged 'myfile.txt'
 # Retrieve merged file
 > get myfile.txt output/merged.txt
 Successfully retrieved 'myfile.txt' (1792 bytes) -> 'output/merged.txt'
+```
+
+### **Demo Operations Examples**
+
+```bash
+# Check where a file is replicated
+> ls myfile.txt
+File: myfile.txt (FileID: 12345678901234567)
+Replicas:
+  - NodeID: 1111111111111111, Address: 127.0.0.1:5001
+  - NodeID: 2222222222222222, Address: 127.0.0.1:5003
+  - NodeID: 3333333333333333, Address: 127.0.0.1:5005
+
+# List files stored on current VM
+> liststore
+VM NodeID: 2222222222222222
+Files stored locally:
+  - myfile.txt (FileID: 12345678901234567)
+  - data.txt (FileID: 98765432109876543)
+
+# Get file directly from a specific replica (debugging)
+> getfromreplica 127.0.0.1:5003 myfile.txt debug_output.txt
+Successfully retrieved 'myfile.txt' from 127.0.0.1:5003 (1792 bytes)
+
+# View membership with NodeIDs (sorted)
+> list_mem_ids
+NodeID               State        IP:Port                  Inc      HB
+--------------------------------------------------------------------------------
+1111111111111111     ALIVE        127.0.0.1:5001          0        42
+2222222222222222     ALIVE        127.0.0.1:5003          0        38
+3333333333333333     ALIVE        127.0.0.1:5005          0        41
+
+# Trigger concurrent appends from multiple VMs (testing concurrency)
+> multiappend testfile.txt 127.0.0.1:5001,127.0.0.1:5003,127.0.0.1:5005 local1.txt,local2.txt,local3.txt
+Triggered concurrent appends:
+  - 127.0.0.1:5001 appending local1.txt
+  - 127.0.0.1:5003 appending local2.txt
+  - 127.0.0.1:5005 appending local3.txt
+MultiAppend operation initiated successfully
+
+# After multiappend, verify merge reconciled all appends
+> merge testfile.txt
+> get testfile.txt merged_output.txt
+# Check that merged file contains all three appends in order
 ```
 
 ---
@@ -409,6 +470,36 @@ Each node creates a log file in `logs/<nodeID>.log`:
 ```bash
 # View node logs
 tail -f logs/127.0.0.1:5001:*.log | grep -E "(CREATE|GET|APPEND|MERGE|FAILURE|REREPLICATION)"
+```
+
+### **6. Using Demo Operations for Testing**
+```bash
+# Test 1: Verify replica placement after create
+> create testfiles/test.txt hydfs_test.txt
+> ls hydfs_test.txt
+# Verify 3 replicas are created
+
+# Test 2: Check local storage on each VM
+> liststore
+# Verify files are distributed across cluster
+
+# Test 3: Verify consistency across replicas
+> getfromreplica 127.0.0.1:5001 hydfs_test.txt replica1.txt
+> getfromreplica 127.0.0.1:5002 hydfs_test.txt replica2.txt
+> diff replica1.txt replica2.txt
+# Should be identical before any appends
+
+# Test 4: Test concurrent appends with multiappend
+> multiappend shared.txt 127.0.0.1:5001,127.0.0.1:5002,127.0.0.1:5003 data1.txt,data2.txt,data3.txt
+# Wait 30 seconds for background merge
+> getfromreplica 127.0.0.1:5001 shared.txt merged1.txt
+> getfromreplica 127.0.0.1:5002 shared.txt merged2.txt
+> diff merged1.txt merged2.txt
+# Should be identical after merge
+
+# Test 5: Check NodeID to verify consistent hashing
+> list_mem_ids
+# Use NodeIDs to manually verify replica selection matches consistent hashing algorithm
 ```
 
 ---
