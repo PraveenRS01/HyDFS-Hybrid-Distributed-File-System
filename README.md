@@ -382,23 +382,23 @@ MultiAppend operation initiated successfully
 ## **Consistency Guarantees**
 
 ### **Write Guarantees**
-- ✅ **Quorum Write (W=2)**: CREATE/APPEND completes when 2 out of 3 replicas acknowledge
-- ✅ **Per-Client Ordering**: Multiple appends from the same client are ordered by timestamp
-- ✅ **Durability**: Data persisted to disk on replicas before ACK
+- **Quorum Write (W=2)**: CREATE/APPEND completes when 2 out of 3 replicas acknowledge
+- **Per-Client Ordering**: Multiple appends from the same client are ordered by timestamp
+- **Durability**: Data persisted to disk on replicas before ACK
 
 ### **Read Guarantees**
-- ✅ **Quorum Read (R=2)**: GET reads from 2 replicas
-- ✅ **Read-After-Write**: W + R > N guarantees intersection with latest write
+- **Quorum Read (R=2)**: GET reads from 2 replicas
+- **Read-After-Write**: W + R > N guarantees intersection with latest write
 
 ### **Failure Guarantees**
-- ✅ **2-Failure Tolerance**: System operational with up to 2 simultaneous failures
-- ✅ **Automatic Detection**: Gossip protocol detects failures within T_fail (2 seconds)
-- ✅ **Automatic Re-Replication**: Under-replicated files are re-replicated within 10 seconds
+- **2-Failure Tolerance**: System operational with up to 2 simultaneous failures
+- **Automatic Detection**: Gossip protocol detects failures within T_fail (2 seconds)
+- **Automatic Re-Replication**: Under-replicated files are re-replicated within 10 seconds
 
 ### **Consistency Model**
-- ✅ **Eventual Consistency**: Background merge reconciles divergent replicas
-- ✅ **Deterministic Ordering**: Appends ordered globally by client timestamp
-- ✅ **Concurrent Append Safety**: Multiple clients can append simultaneously; merge reconciles
+- **Eventual Consistency**: Background merge reconciles divergent replicas
+- **Deterministic Ordering**: Appends ordered globally by client timestamp
+- **Concurrent Append Safety**: Multiple clients can append simultaneously; merge reconciles
 
 ---
 
